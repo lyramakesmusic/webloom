@@ -1,6 +1,6 @@
 // app.js - Main application initialization and state management
 
-const DEFAULT_ENDPOINT = 'http://localhost:1234/v1';
+const DEFAULT_PORT = 1234;
 
 // Global app state
 let appState = {
@@ -10,7 +10,10 @@ let appState = {
         selected_path: []  // DAG: array of node IDs from root to selected, determines which parent path to follow
     },
     settings: {
-        model: DEFAULT_ENDPOINT,
+        local: true,
+        local_port: DEFAULT_PORT,
+        local_model: '',
+        model: '',
         api_key: '',
         temperature: 0.9,
         min_p: 0.01,
@@ -61,7 +64,6 @@ function init() {
     // Initial render
     renderTree();
     updateEditor();
-    updateProviderDetection();
 
     // Set up auto-save
     setupAutoSave();
@@ -98,7 +100,16 @@ function loadSettings() {
     try {
         const saved = localStorage.getItem(STORAGE_KEY_SETTINGS);
         if (saved) {
-            appState.settings = { ...appState.settings, ...JSON.parse(saved) };
+            const settings = JSON.parse(saved);
+            if (settings.local === undefined) {
+                const endpoint = settings.model?.trim();
+                settings.local = !endpoint || /^http:\/\/(localhost|127\.0\.0\.1):1234\/v1\/?$/i.test(endpoint);
+                if (settings.local) {
+                    settings.local_model = settings.oai_model || '';
+                    settings.model = settings.oai_model = '';
+                }
+            }
+            Object.assign(appState.settings, settings);
         }
     } catch (e) {
         console.error('Failed to load settings:', e);
@@ -114,7 +125,7 @@ function saveSettings() {
 }
 
 function applySettingsToUI() {
-    if (!appState.settings.model?.trim()) appState.settings.model = DEFAULT_ENDPOINT;
+    document.getElementById('local-port').value = appState.settings.local_port;
     document.getElementById('model-input').value = appState.settings.model;
     document.getElementById('oai-model-input').value = appState.settings.oai_model || '';
     document.getElementById('api-key-input').value = appState.settings.api_key || '';
@@ -126,8 +137,7 @@ function applySettingsToUI() {
     document.getElementById('siblings-input').value = appState.settings.n_siblings || 3;
     document.getElementById('untitled-toggle').checked = appState.settings.untitled_trick || false;
 
-    // Update model display in bottom bar
-    document.getElementById('model-display').textContent = appState.settings.model || 'No model';
+    showConnection(appState.settings.local);
 }
 
 function integerSetting(id) {
@@ -146,13 +156,40 @@ function updateSettingsFromUI() {
     appState.settings.n_siblings = integerSetting('siblings-input');
     appState.settings.untitled_trick = document.getElementById('untitled-toggle').checked;
 
-    // Update model display
-    document.getElementById('model-display').textContent = appState.settings.model || 'No model';
+    updateModelDisplay();
 
     saveSettings();
 }
 
 function setupSettingsListeners() {
+    document.getElementById('local-tab').addEventListener('click', () => showConnection(true));
+    document.getElementById('other-tab').addEventListener('click', () => showConnection(false));
+    document.getElementById('local-connect').addEventListener('click', connectLocal);
+    document.getElementById('local-settings').addEventListener('click', () => {
+        showLocalOptions(document.getElementById('local-options').hidden);
+    });
+    document.getElementById('local-model').addEventListener('change', event => {
+        appState.settings.local_model = event.target.value;
+        saveSettings();
+        updateLocalSelection();
+    });
+    for (const id of ['local-port', 'local-token']) {
+        const input = document.getElementById(id);
+        input.addEventListener('input', () => {
+            resetLocalConnection();
+            if (id === 'local-port') {
+                appState.settings.local_model = '';
+                if (input.value && input.validity.valid) {
+                    appState.settings.local_port = input.valueAsNumber;
+                    saveSettings();
+                }
+            }
+        });
+        input.addEventListener('keydown', e => {
+            if (e.key === 'Enter') connectLocal();
+        });
+    }
+
     const siblings = document.getElementById('siblings-input');
     for (const [id, delta] of [['siblings-less', -1], ['siblings-more', 1]]) {
         document.getElementById(id).addEventListener('click', () => {
@@ -241,17 +278,10 @@ function updateProviderDetection(modelChanged = false) {
     detectedSpan.textContent = detection.provider === 'openrouter' ? 'OpenRouter' : 'OpenAI-Compatible';
 
     document.getElementById('router-key-group').hidden = detection.provider === 'openai';
-    // Toggle OAI controls visibility
-    const oaiKeyGroup = document.getElementById('oai-key-group');
-    const oaiModelGroup = document.getElementById('oai-model-group');
-
-    if (detection.provider === 'openai') {
-        oaiKeyGroup.style.display = 'block';
-        oaiModelGroup.style.display = 'block';
-    } else {
-        oaiKeyGroup.style.display = 'none';
-        oaiModelGroup.style.display = 'none';
-    }
+    document.getElementById('oai-key-group').hidden = detection.provider !== 'openai';
+    document.getElementById('oai-model-group').hidden = detection.provider !== 'openai';
+    document.getElementById('untitled-toggle').closest('.control-group').hidden =
+        appState.settings.local || !needsUntitledTrick(detection.model);
 
     // Auto-enable untitled.txt trick for Anthropic models
     const untitledToggle = document.getElementById('untitled-toggle');
@@ -259,6 +289,135 @@ function updateProviderDetection(modelChanged = false) {
         untitledToggle.checked = true;
         appState.settings.untitled_trick = true;
         saveSettings();
+    }
+}
+
+// LM Studio discovery runs only in response to Connect or a generation action.
+let localRequest = null;
+
+function updateModelDisplay() {
+    const settings = appState.settings;
+    document.getElementById('model-display').textContent = settings.local
+        ? document.getElementById('local-model').value || 'LM Studio'
+        : settings.model || 'No model';
+}
+
+function showConnection(local) {
+    if (appState.settings.local !== local) {
+        if (localRequest) resetLocalConnection();
+        appState.settings.local = local;
+        saveSettings();
+    }
+    document.getElementById('local-tab').setAttribute('aria-pressed', local);
+    document.getElementById('other-tab').setAttribute('aria-pressed', !local);
+    document.getElementById('local-controls').hidden = !local;
+    document.getElementById('other-controls').hidden = local;
+    updateProviderDetection();
+    updateModelDisplay();
+}
+
+function showLocalOptions(open) {
+    document.getElementById('local-options').hidden = !open;
+    document.getElementById('local-settings').setAttribute('aria-expanded', open);
+}
+
+function localStatus(message, state = '') {
+    const status = document.getElementById('local-status');
+    status.textContent = message;
+    status.dataset.state = state;
+}
+
+function resetLocalConnection() {
+    localRequest?.abort();
+    localRequest = null;
+    const button = document.getElementById('local-connect');
+    button.disabled = false;
+    button.textContent = 'Connect';
+    document.getElementById('local-picker').hidden = true;
+    document.getElementById('local-model').replaceChildren();
+    localStatus('Uses LM Studio on this device.');
+    updateModelDisplay();
+}
+
+function updateLocalSelection() {
+    const picker = document.getElementById('local-model');
+    picker.title = picker.value;
+    updateModelDisplay();
+    localStatus(picker.value ? 'Connected' : 'Connected. Choose a model.', 'ready');
+}
+
+async function connectLocal() {
+    if (localRequest) return false;
+    const port = document.getElementById('local-port');
+    if (!port.value || !port.validity.valid) {
+        showLocalOptions(true);
+        localStatus('Enter a port between 1 and 65535.', 'error');
+        return false;
+    }
+    const button = document.getElementById('local-connect');
+    const picker = document.getElementById('local-model');
+    const token = document.getElementById('local-token').value.trim();
+    const request = localRequest = new AbortController();
+    const timer = setTimeout(() => request.abort(), 15000);
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    localStatus('Allow access to this device if prompted.');
+    try {
+        const result = await listLocalModels(`http://localhost:${port.valueAsNumber}`, token, request.signal);
+        if (localRequest !== request) return false;
+        if (result.authRequired) {
+            showLocalOptions(true);
+            localStatus(token ? 'LM Studio rejected this token. Check it and retry.' : 'Enter your LM Studio API token and retry.', 'error');
+            return false;
+        }
+        const { loaded, available } = result;
+        const ids = [...loaded, ...available];
+        if (!ids.length) {
+            localStatus('No language models found. Download a model in LM Studio, then retry.', 'error');
+            return false;
+        }
+        const saved = appState.settings.local_model;
+        const selected = ids.includes(saved) ? saved :
+            loaded.length === 1 ? loaded[0] : ids.length === 1 ? ids[0] : '';
+        picker.replaceChildren();
+        if (!selected) {
+            const placeholder = new Option('Choose a model…', '');
+            placeholder.disabled = true;
+            picker.append(placeholder);
+        }
+        for (const [label, models] of [['Loaded', loaded], ['Available', available]]) {
+            if (!models.length) continue;
+            const group = document.createElement('optgroup');
+            group.label = label;
+            for (const id of models) group.append(new Option(id, id));
+            picker.append(group);
+        }
+        picker.value = selected;
+        document.getElementById('local-picker').hidden = false;
+        showLocalOptions(false);
+        updateLocalSelection();
+        return Boolean(selected);
+    } catch (error) {
+        if (localRequest !== request) return false;
+        if (error.name === 'AbortError' || error instanceof TypeError) {
+            localStatus('Can’t reach LM Studio on this device.\n1. In Developer, start the server.\n2. Server Settings → Enable CORS.\n3. Allow browser access and retry.', 'error');
+        } else {
+            localStatus(error instanceof SyntaxError ? 'Unexpected server response. Check the port in server settings.' : error.message, 'error');
+        }
+        return false;
+    } finally {
+        clearTimeout(timer);
+        if (localRequest === request) {
+            localRequest = null;
+            button.disabled = false;
+            const failed = document.getElementById('local-status').dataset.state === 'error';
+            if (failed) {
+                document.getElementById('local-picker').hidden = true;
+                picker.replaceChildren();
+                updateModelDisplay();
+            }
+            button.textContent = failed ? 'Retry' : 'Refresh models';
+        }
     }
 }
 

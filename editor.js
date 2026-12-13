@@ -96,18 +96,9 @@ function splitAtCursor() {
     if (document.activeElement === document.getElementById('editor')) placeCursorAtPosition(position);
 }
 
-async function generateFromCursor(count = integerSetting('siblings-input')) {
+function generateFromCursor(count = integerSetting('siblings-input')) {
     if (!appState.tree.selected_node_id) return showError('Type a seed in the editor first');
-    splitAtCursor();
-    const parentId = appState.tree.selected_node_id;
-    const resultId = await generateCompletions(parentId, count);
-    if (count === 1 && resultId && appState.tree.selected_node_id === parentId) {
-        selectNode(resultId);
-        clearMobileCompletions();
-        const editor = document.getElementById('editor');
-        if (document.activeElement === editor) placeCursorAtPosition(editorState.segments.at(-1)?.end ?? 0);
-        editor.scrollTop = editor.scrollHeight;
-    }
+    return generateCompletions(appState.tree.selected_node_id, count, { fromCursor: true });
 }
 
 function debouncedRenderTree() {

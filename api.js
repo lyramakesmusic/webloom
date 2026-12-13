@@ -112,6 +112,37 @@ function getApiKey(settings, detection) {
     }
 }
 
+// Native LM Studio responses distinguish loaded instances from downloaded models.
+async function listLocalModels(base, token, signal) {
+    const options = {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal, targetAddressSpace: 'loopback', cache: 'no-store'
+    };
+    const response = await fetch(base + '/api/v1/models', options);
+    if (response.status === 401 || response.status === 403) return { authRequired: true };
+    const result = response.ok ? await response.json() : null;
+    if (Array.isArray(result?.models)) {
+        const loaded = [], available = [];
+        for (const model of result.models) {
+            if (model.type !== 'llm') continue;
+            if (model.loaded_instances?.length) {
+                for (const instance of model.loaded_instances) loaded.push(instance.id);
+            } else {
+                available.push(model.key);
+            }
+        }
+        return { loaded, available };
+    }
+
+    // Older LM Studio versions only expose the OpenAI-compatible listing.
+    const legacy = await fetch(base + '/v1/models', options);
+    if (legacy.status === 401 || legacy.status === 403) return { authRequired: true };
+    if (!legacy.ok) throw new Error(`Model list failed (HTTP ${legacy.status}). Check the server port.`);
+    const { data } = await legacy.json();
+    if (!Array.isArray(data)) throw new Error('No model list at this address. Check the server port.');
+    return { loaded: [], available: data.map(model => model.id).filter(Boolean) };
+}
+
 // Stream completion from API
 async function streamCompletion(settings, prompt, onChunk, signal) {
     const { body, isChat, detection } = buildCompletionRequest(settings, prompt);
@@ -134,6 +165,7 @@ async function streamCompletion(settings, prompt, onChunk, signal) {
 
     const response = await fetch(url, {
         method: 'POST',
+        ...(settings.local && { targetAddressSpace: 'loopback' }),
         headers: headers,
         body: JSON.stringify(body),
         signal

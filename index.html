@@ -42,33 +42,55 @@
             </div>
 
             <div class="sidebar-content">
-                <h2>Connection <span id="provider-detected">OpenAI-Compatible</span></h2>
-                <div class="control-group">
-                    <div class="model-label">
-                        <label for="model-input">Model or endpoint</label>
-                        <button class="info-btn" id="endpoint-info-btn" title="Model and endpoint formats">
-                            <i class="bi bi-info-circle"></i>
-                        </button>
+                <h2>Connection
+                    <button class="info-btn" id="endpoint-info-btn" title="Connection help" aria-label="Connection help">
+                        <i class="bi bi-info-circle"></i>
+                    </button>
+                </h2>
+                <div class="connection-tabs">
+                    <button id="local-tab" aria-pressed="true"><i class="bi bi-laptop"></i> LM Studio</button>
+                    <button id="other-tab" aria-pressed="false"><i class="bi bi-cloud"></i> Other APIs</button>
+                </div>
+                <div id="local-controls">
+                    <div class="local-row">
+                        <button id="local-connect" class="btn-half">Connect</button>
+                        <button id="local-settings" class="btn-icon-ghost" aria-expanded="false" aria-controls="local-options"
+                            title="Server settings" aria-label="Server settings"><i class="bi bi-gear"></i></button>
                     </div>
-                    <textarea id="model-input" rows="1" placeholder="provider/model or http://…"
-                        autocapitalize="none" autocomplete="off" spellcheck="false"></textarea>
+                    <div id="local-options" hidden>
+                        <div class="control-group">
+                            <label for="local-port">Server port</label>
+                            <input type="number" id="local-port" min="1" max="65535" value="1234">
+                        </div>
+                        <div class="control-group">
+                            <label for="local-token">API token</label>
+                            <input type="password" id="local-token" autocomplete="off" placeholder="Optional, for this session">
+                        </div>
+                    </div>
+                    <div id="local-picker" class="control-group" hidden>
+                        <label for="local-model">Model</label>
+                        <select id="local-model"></select>
+                    </div>
+                    <div id="local-status" role="status">Uses LM Studio on this device.</div>
                 </div>
-
-                <!-- API Key -->
-                <div class="control-group" id="router-key-group" hidden>
-                    <label for="api-key-input">API key</label>
-                    <input type="password" id="api-key-input" placeholder="Enter API key">
-                </div>
-
-                <!-- OpenAI-compatible connection -->
-                <div class="control-group oai-controls" id="oai-key-group">
-                    <label for="oai-api-key-input">Session API key</label>
-                    <input type="password" id="oai-api-key-input" placeholder="Optional, for this session">
-                </div>
-
-                <div class="control-group oai-controls" id="oai-model-group">
-                    <label for="oai-model-input">Model name</label>
-                    <input type="text" id="oai-model-input" placeholder="Model name (optional)">
+                <div id="other-controls" hidden>
+                    <div class="control-group">
+                        <label for="model-input">Model or endpoint <span id="provider-detected"></span></label>
+                        <textarea id="model-input" rows="1" placeholder="provider/model or http://…"
+                            autocapitalize="none" autocomplete="off" spellcheck="false"></textarea>
+                    </div>
+                    <div class="control-group" id="router-key-group">
+                        <label for="api-key-input">OpenRouter API key</label>
+                        <input type="password" id="api-key-input" placeholder="Enter API key">
+                    </div>
+                    <div class="control-group" id="oai-key-group" hidden>
+                        <label for="oai-api-key-input">Session API key</label>
+                        <input type="password" id="oai-api-key-input" placeholder="Optional, for this session">
+                    </div>
+                    <div class="control-group" id="oai-model-group" hidden>
+                        <label for="oai-model-input">Model name</label>
+                        <input type="text" id="oai-model-input" placeholder="Model name (optional)">
+                    </div>
                 </div>
 
                 <h2>Sampling
@@ -279,11 +301,16 @@
     <div class="popup-overlay" id="endpoint-info-popup">
         <div class="popup">
             <div class="popup-header">
-                <span>Model / Endpoint</span>
+                <span>Connection help</span>
                 <button class="popup-close" id="endpoint-info-close">&times;</button>
             </div>
             <div class="popup-body">
-                <p>This field accepts two formats:</p>
+                <h4>LM Studio</h4>
+                <p>Start the server in LM Studio’s Developer tab and turn on Enable CORS in Server Settings.
+                    Keep Serve on Local Network off for use on this device. Choose Connect and allow local access if your browser asks.</p>
+                <p>Use the gear to change the port or enter a session token. LM Studio
+                    <a href="https://lmstudio.ai/docs/cli/serve/server-start" target="_blank" rel="noopener">recommends authentication</a>
+                    with CORS enabled. To use a server on another device, choose Other APIs.</p>
 
                 <h4>OpenRouter Models</h4>
                 <p>Enter a model name from <a href="https://openrouter.ai/models" target="_blank">OpenRouter's model list</a>. The OpenRouter endpoint is built-in, so you only need the model string:</p>

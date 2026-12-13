@@ -81,27 +81,51 @@ function clearMobileCompletions() {
 
 // Get current settings from UI
 function getCurrentSettings() {
-    const modelInput = document.getElementById('model-input').value.trim();
-
+    const local = appState.settings.local;
+    const field = id => document.getElementById(id).value.trim();
     return {
-        model: modelInput,
-        api_key: document.getElementById('api-key-input').value.trim(),
-        oai_api_key: document.getElementById('oai-api-key-input')?.value.trim() || '',
-        oai_model: document.getElementById('oai-model-input')?.value.trim() || '',
+        local,
+        model: local ? `http://localhost:${appState.settings.local_port}/v1` : field('model-input'),
+        api_key: local ? '' : field('api-key-input'),
+        oai_api_key: field(local ? 'local-token' : 'oai-api-key-input'),
+        oai_model: field(local ? 'local-model' : 'oai-model-input'),
         temperature: parseFloat(document.getElementById('temp-slider').value),
         min_p: parseFloat(document.getElementById('minp-slider').value),
         max_tokens: integerSetting('max-tokens-input'),
         n_siblings: integerSetting('siblings-input'),
-        untitled_trick: document.getElementById('untitled-toggle').checked
+        untitled_trick: !local && document.getElementById('untitled-toggle').checked
     };
 }
 
 // Generate completions for a parent node
-async function generateCompletions(parentNodeId, overrideCount = null, reroll = false) {
+async function generateCompletions(parentNodeId, overrideCount = null, { reroll = false, fromCursor = false } = {}) {
     const tree = appState.tree;
+    if (localRequest) return;
+    if (appState.settings.local && !document.getElementById('local-model').value) {
+        const before = tree.selected_node_id;
+        const original = getFullText(tree.nodes, before, tree.selected_path);
+        const cursor = getCursorPosition(document.getElementById('editor'));
+        const ready = document.getElementById('local-picker').hidden && await connectLocal();
+        if (!appState.settings.local || tree !== appState.tree) return;
+        if (!ready) {
+            const sidebar = document.getElementById('sidebar');
+            if (sidebar.classList.contains('collapsed') || isMobileView()) {
+                document.getElementById('sidebar-expand-btn').click();
+            }
+            sidebar.querySelector('.sidebar-content').scrollTop = 0;
+            return;
+        }
+        if (before !== tree.selected_node_id || original !== getFullText(tree.nodes, before, tree.selected_path) ||
+            (fromCursor && cursor !== getCursorPosition(document.getElementById('editor')))) return;
+    }
+
+    if (fromCursor) {
+        splitAtCursor();
+        parentNodeId = tree.selected_node_id;
+    }
     const settings = getCurrentSettings();
     const n = overrideCount ?? settings.n_siblings;
-    const parent = appState.tree.nodes[parentNodeId];
+    const parent = tree.nodes[parentNodeId];
 
     if (!parent) {
         showError('Parent node not found');
@@ -208,6 +232,13 @@ async function generateCompletions(parentNodeId, overrideCount = null, reroll = 
         x === treeCanvas.pan.x && y === treeCanvas.pan.y) {
         fitTree(isMobileView() ? completed : [parent, ...completed], treeCanvas.zoom);
     }
+    if (fromCursor && n === 1 && tree.selected_node_id === parentNodeId) {
+        selectNode(completed[0].id);
+        clearMobileCompletions();
+        const editor = document.getElementById('editor');
+        if (document.activeElement === editor) placeCursorAtPosition(editorState.segments.at(-1)?.end ?? 0);
+        editor.scrollTop = editor.scrollHeight;
+    }
     return completed[0].id;
 }
 
@@ -227,7 +258,7 @@ function cancelAllGenerations() {
 function rerollSiblings() {
     const parentId = appState.tree.selected_path.at(-2);
     if (!parentId) return showError('Select a branch to reroll');
-    return generateCompletions(parentId, null, true);
+    return generateCompletions(parentId, null, { reroll: true });
 }
 
 // Show/hide generating UI state

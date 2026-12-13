@@ -227,7 +227,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent-blue
 .control-group input[type="text"],
 .control-group input[type="password"],
 .control-group input[type="number"],
-.control-group textarea {
+.control-group textarea,
+.control-group select {
     width: 100%;
     padding: 8px 10px;
     border-radius: 5px;
@@ -241,7 +242,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent-blue
 }
 
 .control-group input:focus,
-.control-group textarea:focus {
+.control-group textarea:focus,
+.control-group select:focus {
     border-color: var(--accent-blue);
 }
 
@@ -313,8 +315,56 @@ input[type="range"]::-moz-range-thumb {
 .stepper button { flex: 0 0 32px; font-size: 17px; }
 .stepper button:hover, #reset-sampling:hover { color: var(--accent-blue); }
 #reset-sampling { font-size: 11px; font-weight: 500; letter-spacing: normal; }
-.model-label { display: flex; align-items: center; gap: 2px; margin-bottom: 7px; }
-.model-label label { margin: 0; }
+.connection-tabs, .local-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.connection-tabs {
+    background: var(--bg-dark);
+    border-radius: 6px;
+    padding: 3px;
+    gap: 2px;
+    margin-bottom: 12px;
+}
+
+.connection-tabs button {
+    background: transparent;
+    color: var(--text-muted);
+    border: 1px solid transparent;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    height: 31px;
+    flex: 1;
+    cursor: pointer;
+}
+
+.connection-tabs i { margin-right: 4px; }
+.connection-tabs button:hover { color: var(--text-primary); }
+.connection-tabs [aria-pressed="true"] {
+    color: var(--text-primary);
+    border-color: #343c46;
+    background: var(--code-highlight);
+}
+
+#local-connect { flex: 1; color: var(--accent-blue); font-weight: 500; }
+#local-connect:disabled { color: var(--text-muted); cursor: progress; }
+#local-settings[aria-expanded="true"] { background: var(--code-highlight); color: var(--accent-blue); }
+#local-options, #local-picker { margin-top: 12px; }
+#local-picker { margin-bottom: 0; }
+#local-model { min-height: 36px; text-overflow: ellipsis; cursor: pointer; }
+#local-status {
+    margin-top: 8px;
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+}
+#local-status[data-state="error"] { color: #f4b890; }
+#local-status[data-state="ready"] { color: var(--success-green); }
 #provider-detected {
     text-transform: none;
     font-size: 11px;
@@ -1028,7 +1078,8 @@ body.canvas-dragging * {
         pointer-events: auto;
         z-index: 199;
     }
-    .sidebar input:not([type="range"]), .sidebar textarea { font-size: 16px; }
+    .sidebar input:not([type="range"]), .sidebar textarea, .sidebar select { font-size: 16px; }
+    .connection-tabs button, #local-connect { height: 40px; font-size: 13px; }
     .stepper button { flex-basis: 38px; }
     .sidebar input[type="number"].value-input { font-size: 16px; }
     .sidebar-toggle, .info-btn { min-width: 32px; min-height: 28px; }
