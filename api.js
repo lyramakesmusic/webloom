@@ -73,7 +73,7 @@ function buildCompletionRequest(settings, prompt) {
             prompt: prompt,
             max_tokens: settings.max_tokens || 32,
             temperature: settings.temperature ?? 1.0,
-            min_p: settings.min_p || 0.01,
+            min_p: settings.min_p ?? 0.01,
             stream: true
         };
     }
@@ -113,8 +113,7 @@ function getApiKey(settings, detection) {
 }
 
 // Stream completion from API
-// abortController: optional, pass in to enable external cancellation
-async function streamCompletion(settings, prompt, onChunk, onDone, onError, abortController = null) {
+async function streamCompletion(settings, prompt, onChunk, signal) {
     const { body, isChat, detection } = buildCompletionRequest(settings, prompt);
     const url = getEndpointUrl(detection, isChat);
     const apiKey = getApiKey(settings, detection);
@@ -133,84 +132,52 @@ async function streamCompletion(settings, prompt, onChunk, onDone, onError, abor
         headers['X-Title'] = 'WebLoom';
     }
 
-    let controller = abortController || new AbortController();
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify(body),
+        signal
+    });
 
-    try {
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: headers,
-            body: JSON.stringify(body),
-            signal: controller.signal
-        });
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            let errorMessage;
-            try {
-                const errorJson = JSON.parse(errorText);
-                errorMessage = errorJson.error?.message || errorJson.message || errorText;
-            } catch {
-                errorMessage = errorText;
-            }
-            throw new Error(`API error ${response.status}: ${errorMessage}`);
+    if (!response.ok) {
+        const errorText = await response.text();
+        let errorMessage;
+        try {
+            const errorJson = JSON.parse(errorText);
+            errorMessage = errorJson.error?.message || errorJson.message || errorText;
+        } catch {
+            errorMessage = errorText;
         }
+        throw new Error(`API error ${response.status}: ${errorMessage}`);
+    }
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let fullText = '';
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let fullText = '';
 
-        while (true) {
-            const { done, value } = await reader.read();
+    while (true) {
+        const { done, value } = await reader.read();
 
-            if (done) break;
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split('\n');
+        buffer = done ? '' : lines.pop();
 
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-
-            for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    const data = line.slice(6).trim();
-
-                    if (data === '[DONE]') {
-                        onDone(fullText);
-                        return { text: fullText, cancel: () => controller.abort() };
-                    }
-
-                    try {
-                        const parsed = JSON.parse(data);
-                        let chunk = '';
-
-                        if (isChat) {
-                            // Chat completion format
-                            chunk = parsed.choices?.[0]?.delta?.content || '';
-                        } else {
-                            // Text completion format
-                            chunk = parsed.choices?.[0]?.text || '';
-                        }
-
-                        if (chunk) {
-                            fullText += chunk;
-                            onChunk(chunk, fullText);
-                        }
-                    } catch (e) {
-                        // Ignore parse errors for partial data
-                    }
-                }
+        for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (!data) continue;
+            if (data === '[DONE]') return fullText;
+            const parsed = JSON.parse(data);
+            if (parsed.error) throw new Error(parsed.error.message || String(parsed.error));
+            const choice = parsed.choices?.[0];
+            const chunk = isChat ? choice?.delta?.content : choice?.text;
+            if (chunk) {
+                fullText += chunk;
+                onChunk(fullText);
             }
         }
-
-        onDone(fullText);
-        return { text: fullText, cancel: () => controller.abort() };
-
-    } catch (error) {
-        if (error.name === 'AbortError') {
-            onDone('');
-        } else {
-            onError(error);
-        }
-        return { text: '', cancel: () => { } };
+        if (done) return fullText;
     }
 }
 

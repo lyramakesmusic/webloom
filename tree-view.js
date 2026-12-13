@@ -29,7 +29,14 @@ function initTreeCanvas() {
     svg.addEventListener('touchmove', handleCanvasTouchMove, { passive: false });
     svg.addEventListener('touchend', handleCanvasTouchEnd);
 
-    // Reset view button (in tree bottom bar)
+    svg.addEventListener('touchcancel', handleCanvasTouchEnd);
+    new ResizeObserver(updateTreeViewport).observe(svg.parentElement);
+    window.addEventListener('pagehide', saveUIState);
+
+    document.getElementById('tree-fit-btn').addEventListener('click', () => fitTree());
+    document.getElementById('zoom-out').addEventListener('click', () => zoomAt(treeCanvas.zoom / 1.2));
+    document.getElementById('zoom-in').addEventListener('click', () => zoomAt(treeCanvas.zoom * 1.2));
+    document.getElementById('zoom-level').addEventListener('click', () => zoomAt(1));
     document.getElementById('tree-reset-view-btn')?.addEventListener('click', resetView);
 }
 
@@ -53,7 +60,7 @@ function resetView() {
 }
 
 function handleCanvasMouseDown(e) {
-    // Only pan when clicking on background (not nodes)
+    if (e.button !== 0) return;
     if (e.target.id === 'tree-bg' || e.target.id === 'tree-canvas') {
         treeCanvas.isDragging = true;
         treeCanvas.dragStart = { x: e.clientX, y: e.clientY };
@@ -81,26 +88,52 @@ function handleCanvasMouseUp() {
     }
 }
 
+let zoomSaveTimer;
+
 function handleCanvasWheel(e) {
     e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? rect.height : 1;
+    if (!e.deltaY) return;
 
+    // 100 wheel pixels ≈ one mouse notch. Trackpad pinch sends smaller Ctrl+wheel deltas.
+    const exponent = -e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.001);
+    zoomAt(treeCanvas.zoom * Math.exp(exponent), e.clientX - rect.left, e.clientY - rect.top);
+}
+
+function zoomAt(scale, x, y) {
     const svg = document.getElementById('tree-canvas');
-    const rect = svg.getBoundingClientRect();
+    x ??= svg.clientWidth / 2;
+    y ??= svg.clientHeight / 2;
+    const zoom = Math.max(0.1, Math.min(3, scale));
+    const ratio = zoom / treeCanvas.zoom;
+    treeCanvas.pan.x = x - (x - treeCanvas.pan.x) * ratio;
+    treeCanvas.pan.y = y - (y - treeCanvas.pan.y) * ratio;
+    treeCanvas.zoom = zoom;
+    updateTreeViewport();
+    clearTimeout(zoomSaveTimer);
+    zoomSaveTimer = setTimeout(saveUIState, 150);
+}
 
-    // Mouse position relative to SVG
-    const mouseX = e.clientX - rect.left;
-    const mouseY = e.clientY - rect.top;
+function fitTree(nodes, maxZoom = 1) {
+    const svg = document.getElementById('tree-canvas');
+    if (!svg.clientWidth || !svg.clientHeight) return;
+    nodes ??= Array.from(document.querySelectorAll('.tree-node'), g => appState.tree.nodes[g.dataset.nodeId]);
+    if (!nodes.length) return resetView();
 
-    // Zoom factor
-    const delta = e.deltaY > 0 ? 0.9 : 1.1;
-    const newZoom = Math.max(0.1, Math.min(3, treeCanvas.zoom * delta));
-
-    // Adjust pan to zoom towards mouse position
-    const zoomRatio = newZoom / treeCanvas.zoom;
-    treeCanvas.pan.x = mouseX - (mouseX - treeCanvas.pan.x) * zoomRatio;
-    treeCanvas.pan.y = mouseY - (mouseY - treeCanvas.pan.y) * zoomRatio;
-
-    treeCanvas.zoom = newZoom;
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    for (const node of nodes) {
+        const { x, y } = node.position;
+        const { width, height } = calculateNodeDimensions(node.text);
+        left = Math.min(left, x);
+        right = Math.max(right, x + width + 24);
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y + height);
+    }
+    treeCanvas.zoom = Math.max(0.1, Math.min(maxZoom,
+        (svg.clientWidth - 40) / (right - left), (svg.clientHeight - 40) / (bottom - top)));
+    treeCanvas.pan.x = (svg.clientWidth - (left + right) * treeCanvas.zoom) / 2;
+    treeCanvas.pan.y = (svg.clientHeight - (top + bottom) * treeCanvas.zoom) / 2;
     updateTreeViewport();
     saveUIState();
 }
@@ -116,7 +149,7 @@ let touchState = {
 };
 
 function handleCanvasTouchStart(e) {
-    // Prevent all default touch behavior on canvas (browser scroll/zoom)
+    if (e.touches.length === 1 && e.target.closest('.plus-group, .hover-btn, .hidden-indicator')) return;
     e.preventDefault();
 
     // Safety check
@@ -229,6 +262,7 @@ function handleCanvasTouchEnd(e) {
 }
 
 function updateTreeViewport() {
+    document.getElementById('zoom-level').textContent = Math.round(treeCanvas.zoom * 100) + '%';
     const viewport = document.getElementById('tree-viewport');
     if (viewport) {
         viewport.setAttribute('transform',
@@ -259,11 +293,11 @@ function updateLoadingNodes() {
     const nodes = appState.tree.nodes;
     Object.values(nodes).forEach(node => {
         if (node.loading) {
-            const g = document.querySelector(`[data-node-id="${node.id}"]`);
+            const g = document.querySelector(`.tree-node[data-node-id="${node.id}"]`);
             if (g) {
                 const textGroup = g.querySelector('g[clip-path]');
                 if (textGroup) {
-                    const displayText = node.text || '⟳ generating...';
+                    const displayText = node.text || 'Generating…';
                     const lines = wrapText(displayText, 36);
                     textGroup.innerHTML = '';
                     lines.forEach((line, i) => {
@@ -327,7 +361,7 @@ function renderTree() {
         if (nodeParentIds.length > 0 && visibleIds.has(node.id)) {
             nodeParentIds.forEach(parentId => {
                 const parent = nodes[parentId];
-                if (parent) {
+                if (parent && visibleIds.has(parentId)) {
                     const edgeKey = `${parent.id}->${node.id}`;
                     const isOnPath = focusedPath.has(edgeKey);
                     const edge = renderEdge(parent, node, isOnPath);
@@ -380,12 +414,12 @@ function renderNode(node, isSelected, isOnPath, hiddenChildren = [], nodes = {})
         : `${node.model || 'unknown'}\ntemp: ${node.temperature ?? '?'}, min_p: ${node.min_p ?? '?'}, max: ${node.max_tokens ?? '?'}`;
     g.appendChild(title);
 
-    // Background rect (sharp corners, VSCode-like)
+    // Background rect
     const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
     rect.setAttribute('class', 'node-bg');
     rect.setAttribute('width', dims.width);
     rect.setAttribute('height', dims.height);
-    rect.setAttribute('rx', '0'); // Sharp corners
+    rect.setAttribute('rx', '6');
     // Model-based border color (human nodes get grey)
     const borderColor = node.type === 'human' ? '#888888' : getModelColor(node.model);
     rect.setAttribute('stroke', borderColor);
@@ -488,7 +522,7 @@ function renderNode(node, isSelected, isOnPath, hiddenChildren = [], nodes = {})
     }
 
     // Text content
-    const displayText = node.loading ? '⟳ generating...' : (node.text || '');
+    const displayText = node.text || (node.loading ? 'Generating…' : '');
     const lines = wrapText(displayText, CHARS_PER_LINE);
 
     // Clip path for text
@@ -519,6 +553,14 @@ function renderNode(node, isSelected, isOnPath, hiddenChildren = [], nodes = {})
     const plusGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
     plusGroup.setAttribute('class', 'plus-group');
     plusGroup.setAttribute('transform', `translate(${dims.width + 12}, ${dims.height / 2})`);
+
+    const hitArea = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    hitArea.setAttribute('x', -12);
+    hitArea.setAttribute('y', -20);
+    hitArea.setAttribute('width', 36);
+    hitArea.setAttribute('height', 40);
+    hitArea.setAttribute('fill', 'transparent');
+    plusGroup.appendChild(hitArea);
 
     const plusCircle = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
     plusCircle.setAttribute('class', 'plus-button');
@@ -606,9 +648,33 @@ function createHoverButton(x, y, iconClass, className) {
 
 // Setup node event handlers
 function setupNodeEventHandlers(g, node, rect, plusGroup, deleteBtn, hoverButtons) {
-    let isDragging = false;
-    let dragStartX = 0, dragStartY = 0;
-    let nodeStartX = 0, nodeStartY = 0;
+    let dragStartX, dragStartY, positions;
+
+    function startDrag(point) {
+        dragStartX = point.clientX;
+        dragStartY = point.clientY;
+        positions = [node, ...getDescendants(appState.tree.nodes, node.id)]
+            .map(n => ({ n, x: n.position.x, y: n.position.y }));
+    }
+
+    function moveDrag(point) {
+        const dx = (point.clientX - dragStartX) / treeCanvas.zoom;
+        const dy = (point.clientY - dragStartY) / treeCanvas.zoom;
+        node.manually_positioned = true;
+        for (const { n, x, y } of positions) {
+            n.position.x = x + dx;
+            n.position.y = y + dy;
+        }
+        // Keep touch targets attached for the full gesture.
+        const nodes = appState.tree.nodes;
+        for (const element of document.querySelectorAll('.tree-node')) {
+            const { x, y } = nodes[element.dataset.nodeId].position;
+            element.setAttribute('transform', `translate(${x},${y})`);
+        }
+        for (const edge of document.querySelectorAll('.tree-edge')) {
+            edge.setAttribute('d', generateSpline(nodes[edge.dataset.parent], nodes[edge.dataset.child]));
+        }
+    }
 
     // Touch drag state
     let touchHoldTimer = null;
@@ -626,110 +692,62 @@ function setupNodeEventHandlers(g, node, rect, plusGroup, deleteBtn, hoverButton
         hoverButtons.setAttribute('opacity', '0');
     });
 
-    // Node dragging (mouse)
-    rect.addEventListener('mousedown', (e) => {
+    rect.addEventListener('mousedown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
         e.stopPropagation();
-        if (e.button === 0) {
-            isDragging = true;
-            const svg = document.getElementById('tree-canvas');
-            const pt = svg.createSVGPoint();
-            pt.x = e.clientX;
-            pt.y = e.clientY;
-            const svgP = pt.matrixTransform(svg.getScreenCTM().inverse());
+        startDrag(e);
+        let moved = false;
 
-            dragStartX = svgP.x;
-            dragStartY = svgP.y;
-            nodeStartX = node.position.x;
-            nodeStartY = node.position.y;
+        function move(event) {
+            if (!moved && Math.hypot(event.clientX - dragStartX, event.clientY - dragStartY) < 4) return;
+            moved = true;
+            moveDrag(event);
         }
-    });
 
-    document.addEventListener('mousemove', (e) => {
-        if (!isDragging) return;
-
-        const svg = document.getElementById('tree-canvas');
-        const pt = svg.createSVGPoint();
-        pt.x = e.clientX;
-        pt.y = e.clientY;
-        const svgP = pt.matrixTransform(svg.getScreenCTM().inverse());
-
-        const dx = (svgP.x - dragStartX) / treeCanvas.zoom;
-        const dy = (svgP.y - dragStartY) / treeCanvas.zoom;
-
-        // Move this node
-        node.position.x = nodeStartX + dx;
-        node.position.y = nodeStartY + dy;
-        node.manually_positioned = true;
-
-        // Move all descendants by the same delta
-        const descendants = getDescendants(appState.tree.nodes, node.id);
-        descendants.forEach(desc => {
-            if (!desc._dragOffset) {
-                // Store original offset from dragged node
-                desc._dragOffset = {
-                    x: desc.position.x - nodeStartX,
-                    y: desc.position.y - nodeStartY
-                };
-            }
-            desc.position.x = node.position.x + desc._dragOffset.x;
-            desc.position.y = node.position.y + desc._dragOffset.y;
-        });
-
-        renderTree();
-    });
-
-    document.addEventListener('mouseup', () => {
-        if (isDragging) {
-            isDragging = false;
-
-            // Clean up drag offsets
-            const descendants = getDescendants(appState.tree.nodes, node.id);
-            descendants.forEach(desc => delete desc._dragOffset);
-
-            const dx = Math.abs(node.position.x - nodeStartX);
-            const dy = Math.abs(node.position.y - nodeStartY);
-
-            if (dx < 5 && dy < 5) {
-                // Click, not drag - select node
-                selectNode(node.id);
-            } else {
-                saveTree();
-            }
+        function finish(event) {
+            document.removeEventListener('mousemove', move);
+            document.removeEventListener('mouseup', finish);
+            window.removeEventListener('blur', finish);
+            if (moved) saveTree();
+            else if (event.type === 'mouseup') selectNode(node.id);
         }
+
+        document.addEventListener('mousemove', move);
+        document.addEventListener('mouseup', finish);
+        window.addEventListener('blur', finish);
     });
 
     // Touch: press-and-hold to drag
     rect.addEventListener('touchstart', (e) => {
         if (e.touches.length !== 1) return; // Let multi-touch propagate for pinch zoom
-        e.stopPropagation();
+        e.preventDefault();
 
         const touch = e.touches[0];
         touchStartPos = { x: touch.clientX, y: touch.clientY };
 
         // Start hold timer
         touchHoldTimer = setTimeout(() => {
-            // Hold complete - enter drag mode
+            if (touchState.isPinching) return;
+            treeCanvas.isDragging = false;
             isTouchDragging = true;
             g.classList.add('drag-ready');
             if (navigator.vibrate) navigator.vibrate(10);
 
-            // Initialize drag positions
-            const svg = document.getElementById('tree-canvas');
-            const pt = svg.createSVGPoint();
-            pt.x = touch.clientX;
-            pt.y = touch.clientY;
-            const svgP = pt.matrixTransform(svg.getScreenCTM().inverse());
-
-            dragStartX = svgP.x;
-            dragStartY = svgP.y;
-            nodeStartX = node.position.x;
-            nodeStartY = node.position.y;
+            startDrag(touch);
         }, HOLD_TIME);
     }, { passive: false });
 
     rect.addEventListener('touchmove', (e) => {
         const touch = e.touches[0];
 
+        if (e.touches.length !== 1 || touchState.isPinching) {
+            clearTimeout(touchHoldTimer);
+            isTouchDragging = false;
+            touchStartPos = null;
+            g.classList.remove('drag-ready');
+            return;
+        }
         if (!isTouchDragging && touchStartPos) {
             // Check if moved too much - cancel hold
             const dx = Math.abs(touch.clientX - touchStartPos.x);
@@ -746,34 +764,7 @@ function setupNodeEventHandlers(g, node, rect, plusGroup, deleteBtn, hoverButton
             e.preventDefault();
             e.stopPropagation();
 
-            const svg = document.getElementById('tree-canvas');
-            const pt = svg.createSVGPoint();
-            pt.x = touch.clientX;
-            pt.y = touch.clientY;
-            const svgP = pt.matrixTransform(svg.getScreenCTM().inverse());
-
-            const dx = (svgP.x - dragStartX) / treeCanvas.zoom;
-            const dy = (svgP.y - dragStartY) / treeCanvas.zoom;
-
-            // Move this node
-            node.position.x = nodeStartX + dx;
-            node.position.y = nodeStartY + dy;
-            node.manually_positioned = true;
-
-            // Move all descendants
-            const descendants = getDescendants(appState.tree.nodes, node.id);
-            descendants.forEach(desc => {
-                if (!desc._dragOffset) {
-                    desc._dragOffset = {
-                        x: desc.position.x - nodeStartX,
-                        y: desc.position.y - nodeStartY
-                    };
-                }
-                desc.position.x = node.position.x + desc._dragOffset.x;
-                desc.position.y = node.position.y + desc._dragOffset.y;
-            });
-
-            renderTree();
+            moveDrag(touch);
         }
     }, { passive: false });
 
@@ -786,14 +777,11 @@ function setupNodeEventHandlers(g, node, rect, plusGroup, deleteBtn, hoverButton
             isTouchDragging = false;
             g.classList.remove('drag-ready');
 
-            // Clean up drag offsets
-            const descendants = getDescendants(appState.tree.nodes, node.id);
-            descendants.forEach(desc => delete desc._dragOffset);
-
             saveTree();
-        } else if (touchStartPos) {
+        } else if (touchStartPos && !touchState.isPinching) {
             // Tap - select node
             selectNode(node.id);
+            clearMobileCompletions();
         }
 
         touchStartPos = null;
@@ -827,6 +815,8 @@ function setupNodeEventHandlers(g, node, rect, plusGroup, deleteBtn, hoverButton
 function renderEdge(parentNode, childNode, isOnPath) {
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     path.setAttribute('class', 'tree-edge' + (isOnPath ? ' on-path' : ''));
+    path.dataset.parent = parentNode.id;
+    path.dataset.child = childNode.id;
     path.setAttribute('d', generateSpline(parentNode, childNode));
     path.setAttribute('fill', 'none');
     return path;
@@ -835,8 +825,9 @@ function renderEdge(parentNode, childNode, isOnPath) {
 // Select a node
 function selectNode(nodeId) {
     // Validate node exists before selecting
-    if (!appState.tree.nodes[nodeId]) return;
+    if (!appState.tree.nodes[nodeId] || appState.tree.nodes[nodeId].loading) return;
 
+    exitLiveSplitMode();
     // DAG: compute path using old path as hint (preserves which parent branch you were on)
     const oldPath = appState.tree.selected_path || [];
     const newPath = getPathToNode(appState.tree.nodes, nodeId, oldPath);
@@ -845,12 +836,11 @@ function selectNode(nodeId) {
 
     // Clear cursor focus when user explicitly selects a node
     if (typeof editorState !== 'undefined') {
-        editorState.cursorNodeId = null;
         editorState.inlineEditNodeId = null;
     }
     renderTree();
-    updateEditor();
-    saveUIState();
+    updateEditor(true);
+    saveTree();
 }
 
 // Delete node with confirmation
@@ -863,27 +853,19 @@ function deleteNodeWithConfirm(node) {
         }
     }
 
-    // If deleting selected node or any ancestor of selected, select parent of deleted
-    const selectedId = appState.tree.selected_node_id;
-    if (selectedId) {
-        const descendants = getDescendants(appState.tree.nodes, node.id);
-        const descendantIds = new Set(descendants.map(d => d.id));
-        if (selectedId === node.id || descendantIds.has(selectedId)) {
-            const nodeParentIds = getParentIds(node);
-            // Use selectNode to properly update path
-            if (nodeParentIds.length > 0) {
-                selectNode(nodeParentIds[0]);
-            } else {
-                appState.tree.selected_node_id = null;
-                appState.tree.selected_path = [];
-            }
-        }
-    }
-
+    pushUndoState();
+    const path = appState.tree.selected_path;
     deleteNode(appState.tree.nodes, node.id);
+    clearMobileCompletions();
+    for (const [id, controller] of activeGenerations) {
+        if (!appState.tree.nodes[id]) controller.abort();
+    }
+    const fallback = [...path].reverse().find(id => appState.tree.nodes[id]);
+    updateSelectedNode(fallback || findRoot(appState.tree.nodes)?.id);
+    exitLiveSplitMode();
     saveTree();
     renderTree();
-    updateEditor();
+    updateEditor(true);
 }
 
 // Model color mapping
@@ -919,6 +901,7 @@ function panToNode(nodeId) {
     const svg = document.getElementById('tree-canvas');
     const rect = svg.getBoundingClientRect();
 
+    if (!rect.width || !rect.height) return;
     const dims = calculateNodeDimensions(node.text);
     const nodeCenterX = node.position.x + dims.width / 2;
     const nodeCenterY = node.position.y + dims.height / 2;

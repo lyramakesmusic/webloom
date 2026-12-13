@@ -1,5 +1,7 @@
 // app.js - Main application initialization and state management
 
+const DEFAULT_ENDPOINT = 'http://localhost:1234/v1';
+
 // Global app state
 let appState = {
     tree: {
@@ -8,7 +10,7 @@ let appState = {
         selected_path: []  // DAG: array of node IDs from root to selected, determines which parent path to follow
     },
     settings: {
-        model: 'moonshotai/kimi-k2',
+        model: DEFAULT_ENDPOINT,
         api_key: '',
         temperature: 0.9,
         min_p: 0.01,
@@ -51,6 +53,7 @@ function init() {
     initToast();
     initPopups();
     initMobile();
+    initMobileCompletions();
 
     // Restore panel order if swapped
     restorePanelOrder();
@@ -111,12 +114,14 @@ function saveSettings() {
 }
 
 function applySettingsToUI() {
-    document.getElementById('model-input').value = appState.settings.model || 'moonshotai/kimi-k2';
+    if (!appState.settings.model?.trim()) appState.settings.model = DEFAULT_ENDPOINT;
+    document.getElementById('model-input').value = appState.settings.model;
+    document.getElementById('oai-model-input').value = appState.settings.oai_model || '';
     document.getElementById('api-key-input').value = appState.settings.api_key || '';
-    document.getElementById('temp-slider').value = appState.settings.temperature || 0.9;
-    document.getElementById('temp-value').value = appState.settings.temperature || 0.9;
-    document.getElementById('minp-slider').value = appState.settings.min_p || 0.01;
-    document.getElementById('minp-value').value = appState.settings.min_p || 0.01;
+    document.getElementById('temp-slider').value = appState.settings.temperature ?? 0.9;
+    document.getElementById('temp-value').value = appState.settings.temperature ?? 0.9;
+    document.getElementById('minp-slider').value = appState.settings.min_p ?? 0.01;
+    document.getElementById('minp-value').value = appState.settings.min_p ?? 0.01;
     document.getElementById('max-tokens-input').value = appState.settings.max_tokens || 32;
     document.getElementById('siblings-input').value = appState.settings.n_siblings || 3;
     document.getElementById('untitled-toggle').checked = appState.settings.untitled_trick || false;
@@ -125,13 +130,20 @@ function applySettingsToUI() {
     document.getElementById('model-display').textContent = appState.settings.model || 'No model';
 }
 
+function integerSetting(id) {
+    const input = document.getElementById(id);
+    const value = Math.round(input.value === '' ? Number(input.defaultValue) : input.valueAsNumber);
+    return Math.min(Number(input.max), Math.max(Number(input.min), value));
+}
+
 function updateSettingsFromUI() {
     appState.settings.model = document.getElementById('model-input').value;
+    appState.settings.oai_model = document.getElementById('oai-model-input').value.trim();
     appState.settings.api_key = document.getElementById('api-key-input').value;
     appState.settings.temperature = parseFloat(document.getElementById('temp-slider').value);
     appState.settings.min_p = parseFloat(document.getElementById('minp-slider').value);
-    appState.settings.max_tokens = parseInt(document.getElementById('max-tokens-input').value);
-    appState.settings.n_siblings = parseInt(document.getElementById('siblings-input').value);
+    appState.settings.max_tokens = integerSetting('max-tokens-input');
+    appState.settings.n_siblings = integerSetting('siblings-input');
     appState.settings.untitled_trick = document.getElementById('untitled-toggle').checked;
 
     // Update model display
@@ -141,6 +153,34 @@ function updateSettingsFromUI() {
 }
 
 function setupSettingsListeners() {
+    const siblings = document.getElementById('siblings-input');
+    for (const [id, delta] of [['siblings-less', -1], ['siblings-more', 1]]) {
+        document.getElementById(id).addEventListener('click', () => {
+            siblings.stepUp(delta);
+            updateSettingsFromUI();
+        });
+    }
+
+    document.getElementById('reset-sampling').addEventListener('click', () => {
+        for (const id of ['siblings-input', 'max-tokens-input', 'temp-slider', 'minp-slider']) {
+            const input = document.getElementById(id);
+            input.value = input.defaultValue;
+            input.dispatchEvent(new Event('input'));
+        }
+        updateSettingsFromUI();
+    });
+
+    const model = document.getElementById('model-input');
+    model.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            model.blur();
+        }
+    });
+    model.addEventListener('input', () => {
+        if (model.value.includes('\n')) model.value = model.value.replace(/\n/g, '');
+    });
+
     // Slider sync
     const sliderPairs = [
         { slider: 'temp-slider', value: 'temp-value' },
@@ -151,34 +191,41 @@ function setupSettingsListeners() {
         const sliderEl = document.getElementById(slider);
         const valueEl = document.getElementById(value);
 
-        sliderEl.addEventListener('input', () => {
+        function syncSlider() {
             valueEl.value = sliderEl.value;
+            sliderEl.style.setProperty('--progress', 100 * sliderEl.valueAsNumber / sliderEl.max + '%');
+        }
+        syncSlider();
+        sliderEl.addEventListener('input', () => {
+            syncSlider();
             updateSettingsFromUI();
         });
 
         valueEl.addEventListener('change', () => {
-            sliderEl.value = valueEl.value;
+            if (valueEl.value !== '') sliderEl.value = valueEl.value;
+            syncSlider();
             updateSettingsFromUI();
         });
     });
 
     // Other inputs
-    ['model-input', 'api-key-input', 'max-tokens-input', 'siblings-input', 'untitled-toggle'].forEach(id => {
+    ['model-input', 'oai-model-input', 'api-key-input', 'max-tokens-input', 'siblings-input', 'untitled-toggle'].forEach(id => {
         const el = document.getElementById(id);
         if (el) {
             el.addEventListener('change', () => {
+                if (el.type === 'number') el.value = integerSetting(id);
                 updateSettingsFromUI();
                 if (id === 'model-input') {
-                    updateProviderDetection();
+                    updateProviderDetection(true);
                 }
             });
 
             // Also on input for text fields
-            if (el.type === 'text' || el.type === 'password') {
+            if (el.type === 'text' || el.type === 'password' || el === model) {
                 el.addEventListener('input', () => {
                     updateSettingsFromUI();
                     if (id === 'model-input') {
-                        updateProviderDetection();
+                        updateProviderDetection(true);
                     }
                 });
             }
@@ -186,13 +233,14 @@ function setupSettingsListeners() {
     });
 }
 
-function updateProviderDetection() {
+function updateProviderDetection(modelChanged = false) {
     const modelInput = document.getElementById('model-input');
     const detectedSpan = document.getElementById('provider-detected');
     const detection = detectProvider(modelInput.value);
 
     detectedSpan.textContent = detection.provider === 'openrouter' ? 'OpenRouter' : 'OpenAI-Compatible';
 
+    document.getElementById('router-key-group').hidden = detection.provider === 'openai';
     // Toggle OAI controls visibility
     const oaiKeyGroup = document.getElementById('oai-key-group');
     const oaiModelGroup = document.getElementById('oai-model-group');
@@ -207,7 +255,7 @@ function updateProviderDetection() {
 
     // Auto-enable untitled.txt trick for Anthropic models
     const untitledToggle = document.getElementById('untitled-toggle');
-    if (modelInput.value.toLowerCase().includes('anthropic')) {
+    if (modelChanged && needsUntitledTrick(detection.model)) {
         untitledToggle.checked = true;
         appState.settings.untitled_trick = true;
         saveSettings();
@@ -221,62 +269,32 @@ function updateProviderDetection() {
 function loadTree() {
     try {
         const saved = localStorage.getItem(STORAGE_KEY_TREE);
-        if (saved) {
-            const tree = JSON.parse(saved);
-            if (tree.nodes && typeof tree.nodes === 'object') {
-                appState.tree = tree;
-
-                // Find root node (no parents)
-                const root = Object.values(appState.tree.nodes).find(n => isRoot(n));
-
-                // If no root, clear all orphaned nodes
-                if (!root && Object.keys(appState.tree.nodes).length > 0) {
-                    console.warn('Clearing orphaned nodes - no root found');
-                    appState.tree.nodes = {};
-                    appState.tree.selected_node_id = null;
-                    appState.tree.selected_path = [];
-                }
-
-                // Validate selected_node_id exists, fallback to root
-                if (!appState.tree.selected_node_id || !appState.tree.nodes[appState.tree.selected_node_id]) {
-                    appState.tree.selected_node_id = root ? root.id : null;
-                }
-
-                // Initialize/validate selected_path for DAG navigation
-                if (!Array.isArray(appState.tree.selected_path)) {
-                    appState.tree.selected_path = [];
-                }
-                // Recompute path if missing or stale (uses stored path as hint for continuity)
-                if (appState.tree.selected_node_id) {
-                    const path = getPathToNode(appState.tree.nodes, appState.tree.selected_node_id, appState.tree.selected_path);
-                    appState.tree.selected_path = path.map(n => n.id);
-                }
-            }
-        }
+        if (saved) appState.tree = importTree(saved);
     } catch (e) {
         console.error('Failed to load tree:', e);
+        showError('Could not load the saved tree. ' + e.message);
     }
 }
 
 function saveTree() {
+    clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
     try {
-        localStorage.setItem(STORAGE_KEY_TREE, JSON.stringify(appState.tree));
+        localStorage.setItem(STORAGE_KEY_TREE, JSON.stringify(treeSnapshot(appState.tree)));
     } catch (e) {
         console.error('Failed to save tree:', e);
+        showError('Could not save locally. Export the tree to keep your changes.');
     }
 }
 
 function setupAutoSave() {
-    // Auto-save tree every 5 seconds if changed
-    let lastSavedTree = JSON.stringify(appState.tree);
-
-    setInterval(() => {
-        const currentTree = JSON.stringify(appState.tree);
-        if (currentTree !== lastSavedTree) {
-            saveTree();
-            lastSavedTree = currentTree;
-        }
-    }, 5000);
+    function flushChanges() {
+        if (saveDebounceTimer !== null || activeGenerations.size) saveTree();
+    }
+    window.addEventListener('pagehide', flushChanges);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) flushChanges();
+    });
 }
 
 // ============================================
@@ -331,7 +349,6 @@ function initSidebar() {
     const expandBtn = document.getElementById('sidebar-expand-btn');
     const overlay = document.getElementById('sidebar-overlay');
 
-    const isMobile = () => window.innerWidth <= 768;
 
     function closeMobileSidebar() {
         sidebar.classList.remove('mobile-open');
@@ -344,7 +361,7 @@ function initSidebar() {
     }
 
     collapseBtn.addEventListener('click', (e) => {
-        if (isMobile()) {
+        if (isMobileView()) {
             closeMobileSidebar();
         } else {
             sidebar.classList.add('collapsed');
@@ -355,7 +372,7 @@ function initSidebar() {
     });
 
     expandBtn.addEventListener('click', (e) => {
-        if (isMobile()) {
+        if (isMobileView()) {
             openMobileSidebar();
         } else {
             sidebar.classList.remove('collapsed');
@@ -378,7 +395,7 @@ function initSidebar() {
     });
 
     // Apply saved state (desktop only)
-    if (appState.ui.sidebar_collapsed && !isMobile()) {
+    if (appState.ui.sidebar_collapsed && !isMobileView()) {
         sidebar.classList.add('collapsed');
         expandBtn.style.display = 'flex';
     }
@@ -426,22 +443,12 @@ function handleTreeImport(e) {
                 return;
             }
 
+            if (activeGenerations.size) cancelAllGenerations();
+            clearMobileCompletions();
+            pushUndoState();
+            exitLiveSplitMode();
+            editorState.inlineEditNodeId = null;
             appState.tree = tree;
-
-            // Validate/fix selected_node_id
-            if (!appState.tree.selected_node_id || !appState.tree.nodes[appState.tree.selected_node_id]) {
-                const root = findRoot(appState.tree.nodes);
-                appState.tree.selected_node_id = root ? root.id : null;
-            }
-
-            // Initialize selected_path for DAG navigation
-            if (!Array.isArray(appState.tree.selected_path)) {
-                appState.tree.selected_path = [];
-            }
-            if (appState.tree.selected_node_id) {
-                const path = getPathToNode(appState.tree.nodes, appState.tree.selected_node_id, appState.tree.selected_path);
-                appState.tree.selected_path = path.map(n => n.id);
-            }
 
             saveTree();
             renderTree();
@@ -570,6 +577,9 @@ function initPanelDrag() {
                 mainContent.insertBefore(resizer, editorPanel);
             }
 
+            const [left, right] = mainContent.querySelectorAll('.panel');
+            left.style.flex = `0 0 ${appState.ui.left_panel_width}%`;
+            right.style.flex = '';
             // Save the order
             appState.ui.panels_swapped = !treePanelFirst;
             saveUIState();
@@ -582,31 +592,36 @@ function initPanelDrag() {
 // ============================================
 
 function initBottomBar() {
+    // Keep the editor selection when a toolbar button is pressed.
+    document.querySelector('.editor-bottom-bar').addEventListener('mousedown', e => {
+        if (e.target.closest('button')) e.preventDefault();
+    });
     // Generate button - splits at cursor if not at end, then generates
     document.getElementById('generate-btn').addEventListener('click', () => {
         generateFromCursor();
     });
 
     // Cancel button
-    document.getElementById('cancel-btn').addEventListener('click', () => {
-        cancelAllGenerations();
-    });
+    document.getElementById('cancel-btn').addEventListener('click', cancelAllGenerations);
+    document.getElementById('tree-cancel-btn').addEventListener('click', cancelAllGenerations);
 
     // Tree panel autoformat button (mobile)
     document.getElementById('tree-autoformat-btn')?.addEventListener('click', () => {
+        pushUndoState();
         autoformatTree(appState.tree.nodes);
+        fitTree();
         renderTree();
         saveTree();
     });
 
-    // Tree panel reset view button (mobile)
-    document.getElementById('tree-reset-view-btn')?.addEventListener('click', () => {
-        resetViewToSelected();
+    document.getElementById('tree-delete-btn').addEventListener('click', () => {
+        const selected = appState.tree.nodes[appState.tree.selected_node_id];
+        if (selected) deleteNodeWithConfirm(selected);
     });
 
     // Continue button - splits at cursor if not at end, generates single child and selects it
     document.getElementById('continue-btn').addEventListener('click', () => {
-        continueFromCursor();
+        generateFromCursor(1);
     });
 
     // Reroll button
@@ -618,7 +633,7 @@ function initBottomBar() {
     document.getElementById('copy-text-btn').addEventListener('click', () => {
         const selectedId = appState.tree.selected_node_id;
         if (selectedId) {
-            const text = getFullText(appState.tree.nodes, selectedId);
+            const text = getFullText(appState.tree.nodes, selectedId, appState.tree.selected_path);
             navigator.clipboard.writeText(text).then(() => {
                 // Brief visual feedback
                 const btn = document.getElementById('copy-text-btn');
@@ -649,7 +664,7 @@ function updateStats() {
     const selectedId = appState.tree.selected_node_id;
 
     if (selectedId) {
-        const text = getFullText(appState.tree.nodes, selectedId);
+        const text = getFullText(appState.tree.nodes, selectedId, appState.tree.selected_path);
         const charCount = text.length;
         const tokenCount = Math.ceil(charCount / 4); // Rough estimate
 
@@ -660,7 +675,9 @@ function updateStats() {
         document.getElementById('token-count').textContent = '~0 tokens';
     }
 
-    document.getElementById('node-count').textContent = `${Object.keys(appState.tree.nodes).length} nodes`;
+    const n = Object.keys(appState.tree.nodes).length;
+    document.getElementById('node-count').textContent = `${n} node${n === 1 ? '' : 's'}`;
+    document.getElementById('tree-empty').hidden = n > 0;
 }
 
 // ============================================
@@ -691,8 +708,8 @@ function showError(message) {
     body.textContent = displayMessage;
     toast.classList.add('show');
 
-    // Auto-hide after 8 seconds
-    setTimeout(() => {
+    clearTimeout(toast.hideTimer);
+    toast.hideTimer = setTimeout(() => {
         toast.classList.remove('show');
     }, 8000);
 }
@@ -726,6 +743,10 @@ function initPopups() {
     // Close on Escape
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
+            if (!endpointPopup.classList.contains('show')) {
+                document.getElementById('sidebar').classList.remove('mobile-open');
+                document.getElementById('sidebar-overlay').classList.remove('show');
+            }
             endpointPopup?.classList.remove('show');
         }
     });
@@ -742,12 +763,10 @@ function initMobile() {
     const sidebar = document.getElementById('sidebar');
     const overlay = document.getElementById('sidebar-overlay');
 
-    // Check if mobile
-    const isMobile = () => window.innerWidth <= 768;
-
     // Set initial mobile state
     function applyMobileState() {
-        if (isMobile()) {
+        if (isMobileView()) {
+            sidebar.classList.remove('collapsed');
             // Mobile: show tabs, activate current tab's panel
             const activeTab = mobileTabs.querySelector('.mobile-tab.active')?.dataset.tab || 'editor';
             setMobileTab(activeTab);
@@ -775,6 +794,7 @@ function initMobile() {
         }
     }
 
+    let lastTreeSelection;
     // Switch mobile tab
     function setMobileTab(tab) {
         // Update tab buttons
@@ -785,19 +805,43 @@ function initMobile() {
         // Show/hide panels
         editorPanel.classList.toggle('mobile-active', tab === 'editor');
         treePanel.classList.toggle('mobile-active', tab === 'tree');
+        if (tab === 'tree' && lastTreeSelection !== appState.tree.selected_node_id) {
+            lastTreeSelection = appState.tree.selected_node_id;
+            if (lastTreeSelection) {
+                const children = getChildren(appState.tree.nodes, lastTreeSelection);
+                if (children.length) fitTree(children);
+                else resetView();
+            }
+        }
     }
 
     // Tab click handlers
     mobileTabs?.querySelectorAll('.mobile-tab').forEach(tab => {
         tab.addEventListener('click', (e) => {
-            if (isMobile()) {
+            if (isMobileView()) {
                 setMobileTab(tab.dataset.tab);
+                if (tab.dataset.tab === 'editor') {
+                    const editor = document.getElementById('editor');
+                    editor.scrollTop = editor.scrollHeight;
+                }
             }
         });
     });
 
-    // Handle resize
-    window.addEventListener('resize', applyMobileState);
+    function sizeWorkspace() {
+        const viewport = window.visualViewport;
+        const height = viewport?.height || window.innerHeight;
+        document.documentElement.style.setProperty('--workspace-height', height + 'px');
+        document.body.style.top = (viewport?.offsetTop || 0) + 'px';
+        document.body.classList.toggle('compact', height < 520);
+    }
+    window.visualViewport?.addEventListener('resize', sizeWorkspace);
+    window.visualViewport?.addEventListener('scroll', sizeWorkspace);
+    window.addEventListener('resize', () => {
+        sizeWorkspace();
+        applyMobileState();
+    });
+    sizeWorkspace();
 
 
     // Initial setup

@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
     <title>WebLoom</title>
 
     <!-- Favicon -->
@@ -35,57 +35,51 @@
         <!-- Left Sidebar: Settings -->
         <aside class="sidebar" id="sidebar">
             <div class="sidebar-header">
-                <span class="sidebar-title">Settings</span>
+                <span class="sidebar-title"><img src="icon.png" alt="" width="26" height="26">WebLoom</span>
                 <button class="sidebar-toggle" id="sidebar-collapse-btn" title="Collapse sidebar">
-                    <i class="bi bi-chevron-left"></i>
+                    <i class="bi bi-layout-sidebar-inset"></i>
                 </button>
             </div>
 
             <div class="sidebar-content">
-                <!-- Model/Endpoint -->
+                <h2>Connection <span id="provider-detected">OpenAI-Compatible</span></h2>
                 <div class="control-group">
-                    <label>
-                        Model / Endpoint
-                        <button class="info-btn" id="endpoint-info-btn" title="What goes here?">
+                    <div class="model-label">
+                        <label for="model-input">Model or endpoint</label>
+                        <button class="info-btn" id="endpoint-info-btn" title="Model and endpoint formats">
                             <i class="bi bi-info-circle"></i>
                         </button>
-                    </label>
-                    <input type="text" id="model-input" value="moonshotai/kimi-k2"
-                        placeholder="provider/model or http://...">
-                    <div class="help-text">
-                        anthropic/claude-opus-4.5<br>
-                        moonshotai/kimi-k2::deepinfra<br>
-                        http://some-openai-compat-api.com/v1
                     </div>
-                    <div class="detected-text">
-                        Detected: <span id="provider-detected">OpenRouter</span>
-                    </div>
+                    <textarea id="model-input" rows="1" placeholder="provider/model or http://…"
+                        autocapitalize="none" autocomplete="off" spellcheck="false"></textarea>
                 </div>
 
                 <!-- API Key -->
-                <div class="control-group">
-                    <label>API Key</label>
+                <div class="control-group" id="router-key-group" hidden>
+                    <label for="api-key-input">API key</label>
                     <input type="password" id="api-key-input" placeholder="Enter API key">
                 </div>
 
-                <!-- OAI Controls (hidden by default) -->
-                <div class="control-group oai-controls" id="oai-key-group" style="display: none;">
-                    <label>Session API Key</label>
+                <!-- OpenAI-compatible connection -->
+                <div class="control-group oai-controls" id="oai-key-group">
+                    <label for="oai-api-key-input">Session API key</label>
                     <input type="password" id="oai-api-key-input" placeholder="Optional, for this session">
                 </div>
 
-                <div class="control-group oai-controls" id="oai-model-group" style="display: none;">
-                    <label>Model Name</label>
+                <div class="control-group oai-controls" id="oai-model-group">
+                    <label for="oai-model-input">Model name</label>
                     <input type="text" id="oai-model-input" placeholder="Model name (optional)">
                 </div>
 
-                <!-- Temperature -->
+                <h2>Sampling
+                    <button id="reset-sampling" title="Restore sampling defaults"><i class="bi bi-arrow-counterclockwise"></i> Reset</button>
+                </h2>
                 <div class="control-group">
                     <label>
                         Temperature
                         <input type="number" class="value-input" id="temp-value" min="0" max="2" step="0.1" value="0.9">
                     </label>
-                    <input type="range" id="temp-slider" min="0" max="2" step="0.1" value="0.9">
+                    <input type="range" aria-label="Temperature" id="temp-slider" min="0" max="2" step="0.1" value="0.9">
                 </div>
 
                 <!-- Min P -->
@@ -95,51 +89,43 @@
                         <input type="number" class="value-input" id="minp-value" min="0" max="1" step="0.01"
                             value="0.01">
                     </label>
-                    <input type="range" id="minp-slider" min="0" max="1" step="0.01" value="0.01">
+                    <input type="range" aria-label="Min P" id="minp-slider" min="0" max="1" step="0.01" value="0.01">
                 </div>
 
-                <!-- Siblings -->
-                <div class="control-group">
-                    <label>Siblings</label>
-                    <input type="number" id="siblings-input" min="1" max="8" step="1" value="3">
+                <div class="number-row">
+                    <div class="control-group">
+                        <label for="siblings-input">Siblings</label>
+                        <div class="stepper">
+                            <button aria-label="Fewer siblings" id="siblings-less"><i class="bi bi-dash"></i></button>
+                            <input type="number" id="siblings-input" min="1" max="8" step="1" value="3">
+                            <button aria-label="More siblings" id="siblings-more"><i class="bi bi-plus"></i></button>
+                        </div>
+                    </div>
+                    <div class="control-group">
+                        <label for="max-tokens-input">Max tokens</label>
+                        <input type="number" id="max-tokens-input" min="1" max="2000" step="1" value="32">
+                    </div>
                 </div>
-
-                <!-- Max Tokens -->
-                <div class="control-group">
-                    <label>Max Tokens</label>
-                    <input type="number" id="max-tokens-input" min="1" max="2000" step="1" value="32">
-                </div>
-
-                <!-- Untitled.txt Trick -->
                 <div class="control-group">
                     <label class="checkbox-label">
                         <input type="checkbox" id="untitled-toggle">
-                        <span>Untitled.txt Trick</span>
+                        <span>Untitled.txt trick</span>
                     </label>
                 </div>
 
-                <!-- Import/Export -->
-                <div class="control-group import-export-row">
-                    <button id="export-tree-btn" class="btn-half">Export Tree</button>
-                    <button id="import-tree-btn" class="btn-half">Import Tree</button>
-                    <input type="file" id="import-tree-input" accept=".json" style="display: none;">
-                </div>
-
-                <div class="sidebar-divider"></div>
-
-                <!-- Model Legend -->
-                <div class="control-group">
-                    <label>Collaborators</label>
-                    <div id="model-legend" class="model-legend">
-                        <div class="legend-empty">No models yet</div>
-                    </div>
-                </div>
+                <h2>Collaborators</h2>
+                <div id="model-legend" class="model-legend"></div>
+            </div>
+            <div class="import-export-row">
+                <button id="import-tree-btn" class="btn-half" title="Import tree"><i class="bi bi-upload"></i> Import</button>
+                <button id="export-tree-btn" class="btn-half" title="Export tree"><i class="bi bi-download"></i> Export</button>
+                <input type="file" id="import-tree-input" accept=".json" hidden>
             </div>
         </aside>
 
         <!-- Collapsed Sidebar Toggle (top-left) -->
         <button class="sidebar-expand-btn" id="sidebar-expand-btn" style="display: none;" title="Expand sidebar">
-            <i class="bi bi-list"></i>
+            <i class="bi bi-layout-sidebar"></i>
         </button>
 
         <!-- Mobile sidebar overlay -->
@@ -156,24 +142,26 @@
             <!-- Editor Panel (left) -->
             <div class="panel editor-panel" id="editor-panel" data-panel="editor">
                 <div class="panel-header">
-                    <span class="panel-title" draggable="true" data-panel="editor">Editor</span>
+                    <span class="panel-title" draggable="true" data-panel="editor"><i class="bi bi-text-left"></i> Editor</span>
                 </div>
                 <div class="panel-content">
                     <div class="editor-container">
-                        <div id="editor" class="editor" contenteditable="true" spellcheck="false"
-                            placeholder="Start typing to create a seed..."></div>
+                        <div id="editor" class="editor" contenteditable="true" aria-label="Editor" role="textbox" aria-multiline="true" spellcheck="false"
+                            placeholder="Write or paste a seed…"></div>
                     </div>
                 </div>
-                <!-- Mobile Completions Preview (toast-style above bottom bar) -->
-                <div class="mobile-completions" id="mobile-completions"></div>
+                <section class="completion-sheet">
+                    <header>Completions<button id="dismiss-completions" class="btn-icon-ghost" aria-label="Dismiss completions"><i class="bi bi-x-lg"></i></button></header>
+                    <div class="mobile-completions" id="mobile-completions"></div>
+                </section>
                 <!-- Editor Bottom Bar -->
                 <div class="editor-bottom-bar">
                     <div class="generate-cancel-container">
-                        <button id="generate-btn" class="btn-action" title="Generate completions">
+                        <button id="generate-btn" aria-label="Generate" class="btn-action" title="Generate completions (Cmd or Ctrl + Enter)">
                             <i class="bi bi-play-fill"></i>
                             <span>Generate</span>
                         </button>
-                        <button id="cancel-btn" class="btn-action btn-cancel" style="display: none;"
+                        <button id="cancel-btn" aria-label="Cancel" class="btn-action btn-cancel" style="display: none;"
                             title="Cancel generation">
                             <i class="bi bi-stop-fill"></i>
                             <span>Cancel</span>
@@ -191,6 +179,7 @@
                     <button id="split-btn" class="btn-icon-ghost" title="Split node at cursor">
                         <i class="bi bi-scissors"></i>
                     </button>
+                    <div class="editor-bar-spacer"></div>
                     <button id="undo-btn" class="btn-icon-ghost" title="Undo">
                         <i class="bi bi-arrow-counterclockwise"></i>
                     </button>
@@ -206,7 +195,7 @@
             <!-- Tree Panel (right) -->
             <div class="panel tree-panel" id="tree-panel" data-panel="tree">
                 <div class="panel-header">
-                    <span class="panel-title" draggable="true" data-panel="tree">Tree</span>
+                    <span class="panel-title" draggable="true" data-panel="tree"><i class="bi bi-diagram-2"></i> Tree</span>
                 </div>
                 <div class="panel-content">
                     <svg id="tree-canvas" width="100%" height="100%">
@@ -221,15 +210,36 @@
                             <g id="tree-nodes"></g>
                         </g>
                     </svg>
+                    <div id="tree-empty">
+                        <svg width="122" height="78" viewBox="0 0 122 78" fill="none" aria-hidden="true">
+                            <path d="M38 39H81M38 39C69 39 51 10 81 10M38 39C69 39 51 68 81 68" stroke="currentColor" stroke-width="1.5"/>
+                            <g stroke="currentColor" fill="var(--bg-lighter)">
+                                <rect x="1" y="29" width="38" height="20" rx="4"/>
+                                <rect x="81" y="1" width="40" height="18" rx="4"/>
+                                <rect x="81" y="30" width="40" height="18" rx="4" stroke="var(--accent-blue)"/>
+                                <rect x="81" y="59" width="40" height="18" rx="4"/>
+                            </g>
+                            <path d="M9 37H30M9 41H22M89 10H111M89 68H109" stroke="currentColor" stroke-linecap="round"/>
+                            <path d="M89 39H113" stroke="var(--accent-blue)" stroke-linecap="round"/>
+                        </svg>
+                        <span>Branches will appear here</span>
+                    </div>
                 </div>
                 <!-- Tree Bottom Bar -->
                 <div class="tree-bottom-bar">
+                    <button id="zoom-out" class="btn-icon-ghost" title="Zoom out"><i class="bi bi-dash-lg"></i></button>
+                    <button id="zoom-level" class="btn-icon-ghost" title="Actual size">100%</button>
+                    <button id="zoom-in" class="btn-icon-ghost" title="Zoom in"><i class="bi bi-plus-lg"></i></button>
+                    <button id="tree-fit-btn" class="btn-icon-ghost" title="Fit visible branches"><i class="bi bi-arrows-fullscreen"></i></button>
+                    <div class="editor-bar-spacer"></div>
                     <button id="tree-autoformat-btn" class="btn-icon-ghost" title="Autoformat tree">
                         <i class="bi bi-diagram-3"></i>
                     </button>
-                    <button id="tree-reset-view-btn" class="btn-icon-ghost" title="Reset view to selected">
+                    <button id="tree-reset-view-btn" class="btn-icon-ghost" title="Center on selection">
                         <i class="bi bi-bullseye"></i>
                     </button>
+                    <button id="tree-cancel-btn" class="btn-icon-ghost" title="Cancel generation" hidden><i class="bi bi-stop-fill"></i></button>
+                    <button id="tree-delete-btn" class="btn-icon-ghost" title="Delete selected node"><i class="bi bi-trash"></i></button>
                 </div>
             </div>
         </main>
@@ -238,12 +248,11 @@
     <!-- Bottom Bar (stats only) -->
     <footer class="bottom-bar">
         <div class="bottom-left">
-            <span class="stat" id="model-display">moonshotai/kimi-k2::deepinfra</span>
+            <span class="stat" id="model-display"></span>
         </div>
         <div class="bottom-center">
-            <span class="footer-copyright"></span>
             <span class="footer-copyright">© 2026</span> <a href="https://x.com/_lyraaaa_" target="_blank" class="footer-link">lyra bubbles</a>
-            <a href="https://github.com/lyramakesmusic/webloom" target="_blank" class="footer-link">source on github</a>
+            <a href="https://github.com/lyramakesmusic/webloom" target="_blank" class="footer-link">GitHub</a>
             <a href="https://web-loom.org/" target="_blank" class="footer-link">web-loom.org</a>
             <!-- <a href="https://github.com/sponsors/lyramakesmusic" target="_blank" class="footer-link">sponsor pls</a> -->
         </div>
@@ -290,7 +299,7 @@
 
                 <h4>OpenAI-Compatible Endpoints</h4>
                 <p>For self-hosted models or other APIs that follow OpenAI's format, enter a full URL:</p>
-                <code>http://localhost:5000/v1</code>
+                <code>http://localhost:1234/v1</code>
                 <code>https://my-cloudflare-worker.workers.dev</code>
                 <p>When using a URL, the "Session API Key" and "Model Name" fields will appear for additional configuration.</p>
 

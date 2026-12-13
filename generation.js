@@ -5,26 +5,11 @@ let lastRenderTime = 0;
 const RENDER_THROTTLE_MS = 80;
 
 // Mobile completions preview
-const isMobileView = () => window.innerWidth <= 768;
-let mobileCompletionsDismissSetup = false;
+const isMobileView = () => window.matchMedia('(max-width: 768px), (pointer: coarse) and (max-height: 500px)').matches;
 
 function initMobileCompletions() {
-    const container = document.getElementById('mobile-completions');
-    if (!container) return;
-    container.innerHTML = '';
-    container.classList.remove('has-completions');
-
-    // One-time setup for dismiss handlers
-    if (!mobileCompletionsDismissSetup) {
-        mobileCompletionsDismissSetup = true;
-        container.onclick = (e) => {
-            if (e.target === container) clearMobileCompletions();
-        };
-        const editor = document.getElementById('editor');
-        if (editor) {
-            editor.addEventListener('click', () => clearMobileCompletions());
-        }
-    }
+    document.getElementById('editor').addEventListener('click', clearMobileCompletions);
+    document.getElementById('dismiss-completions').addEventListener('click', clearMobileCompletions);
 }
 
 function addMobileCompletion(nodeId) {
@@ -33,8 +18,9 @@ function addMobileCompletion(nodeId) {
     if (!container) return;
 
     const node = appState.tree.nodes[nodeId];
-    const item = document.createElement('div');
+    const item = document.createElement('button');
     item.className = 'mobile-completion-item loading';
+    item.disabled = true;
     item.dataset.nodeId = nodeId;
     item.textContent = 'Generating...';
 
@@ -43,23 +29,11 @@ function addMobileCompletion(nodeId) {
         item.style.borderColor = getModelColor(node.model);
     }
 
-    // Tap vs drag detection
-    let touchStart = null;
-    item.addEventListener('touchstart', (e) => {
-        touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, time: Date.now() };
-    }, { passive: true });
-    item.addEventListener('touchend', (e) => {
-        if (!touchStart) return;
-        const touch = e.changedTouches[0];
-        const dx = Math.abs(touch.clientX - touchStart.x);
-        const dy = Math.abs(touch.clientY - touchStart.y);
-        const dt = Date.now() - touchStart.time;
-        // Tap: small movement, short duration
-        if (dx < 10 && dy < 10 && dt < 300) {
-            selectNode(nodeId);
-            clearMobileCompletions();
-        }
-        touchStart = null;
+    item.addEventListener('click', () => {
+        selectNode(nodeId);
+        clearMobileCompletions();
+        const editor = document.getElementById('editor');
+        editor.scrollTop = editor.scrollHeight;
     });
 
     container.appendChild(item);
@@ -73,7 +47,7 @@ function updateMobileCompletion(nodeId, text) {
 
     const item = container.querySelector(`[data-node-id="${nodeId}"]`);
     if (item) {
-        item.textContent = text || 'Generating...';
+        item.textContent = text.trimStart() || 'Generating…';
     }
 }
 
@@ -85,28 +59,7 @@ function finishMobileCompletion(nodeId) {
     const item = container.querySelector(`[data-node-id="${nodeId}"]`);
     if (item) {
         item.classList.remove('loading');
-    }
-
-    // Check if container needs scrolling (content >= 90% of available height)
-    updateMobileCompletionsScroll();
-}
-
-function updateMobileCompletionsScroll() {
-    const container = document.getElementById('mobile-completions');
-    if (!container) return;
-
-    const vv = window.visualViewport || { height: window.innerHeight };
-    const bottomBarHeight = 80; // editor-bottom-bar + footer approx
-    const availableHeight = vv.height - bottomBarHeight;
-    const contentHeight = container.scrollHeight;
-
-    // Only enable scroll if content >= 90% of available
-    if (contentHeight >= availableHeight * 0.9) {
-        container.style.overflowY = 'auto';
-        container.style.maxHeight = `${availableHeight * 0.9}px`;
-    } else {
-        container.style.overflowY = 'visible';
-        container.style.maxHeight = 'none';
+        item.disabled = false;
     }
 }
 
@@ -124,14 +77,11 @@ function clearMobileCompletions() {
     if (!container) return;
     container.innerHTML = '';
     container.classList.remove('has-completions');
-    container.style.overflowY = '';
-    container.style.maxHeight = '';
 }
 
 // Get current settings from UI
 function getCurrentSettings() {
-    const modelInput = document.getElementById('model-input').value;
-    const detection = detectProvider(modelInput);
+    const modelInput = document.getElementById('model-input').value.trim();
 
     return {
         model: modelInput,
@@ -140,19 +90,15 @@ function getCurrentSettings() {
         oai_model: document.getElementById('oai-model-input')?.value.trim() || '',
         temperature: parseFloat(document.getElementById('temp-slider').value),
         min_p: parseFloat(document.getElementById('minp-slider').value),
-        max_tokens: parseInt(document.getElementById('max-tokens-input').value),
-        n_siblings: parseInt(document.getElementById('siblings-input').value),
+        max_tokens: integerSetting('max-tokens-input'),
+        n_siblings: integerSetting('siblings-input'),
         untitled_trick: document.getElementById('untitled-toggle').checked
     };
 }
 
 // Generate completions for a parent node
-async function generateCompletions(parentNodeId, overrideCount = null) {
-    // Push undo state BEFORE generation so each generation is a separate undo step
-    if (typeof pushUndoState === 'function') {
-        pushUndoState();
-    }
-
+async function generateCompletions(parentNodeId, overrideCount = null, reroll = false) {
+    const tree = appState.tree;
     const settings = getCurrentSettings();
     const n = overrideCount ?? settings.n_siblings;
     const parent = appState.tree.nodes[parentNodeId];
@@ -163,234 +109,125 @@ async function generateCompletions(parentNodeId, overrideCount = null) {
     }
 
     // Get full prompt from root to parent
-    const prompt = getFullText(appState.tree.nodes, parentNodeId);
+    const prompt = getFullText(tree.nodes, parentNodeId, tree.selected_path);
 
     if (!prompt.trim()) {
         showError('Cannot generate from empty prompt');
         return;
     }
 
-    // Create placeholder nodes
-    const placeholderIds = [];
-    const HORIZONTAL_OFFSET = 320;
-    const VERTICAL_GAP = 30;
-    const ESTIMATED_HEIGHT = 50;
-
-    const parentDims = calculateNodeDimensions(parent.text);
-    const parentCenterY = parent.position.y + (parentDims.height / 2);
-    const totalHeight = n * ESTIMATED_HEIGHT + (n - 1) * VERTICAL_GAP;
-    let currentY = parentCenterY - (totalHeight / 2);
-
-    for (let i = 0; i < n; i++) {
-        const id = generateUUID();
-        placeholderIds.push(id);
-
-        appState.tree.nodes[id] = {
-            id: id,
-            parent_id: parentNodeId,
-            type: 'ai',
-            text: '',
-            model: settings.model,
-            temperature: settings.temperature,
-            min_p: settings.min_p,
-            max_tokens: settings.max_tokens,
-            loading: true,
-            error: null,
-            position: {
-                x: parent.position.x + HORIZONTAL_OFFSET,
-                y: currentY
-            }
-        };
-
-        currentY += ESTIMATED_HEIGHT + VERTICAL_GAP;
+    if (!settings.model) {
+        showError('Enter a model or endpoint');
+        return;
     }
 
+    pushUndoState();
+    const previous = reroll ? getChildren(tree.nodes, parentNodeId).filter(node =>
+        node.type === 'ai' && !node.loading && !isConvergence(node) && isLeaf(tree.nodes, node.id)) : [];
+    const startSelection = tree.selected_node_id;
+    const { x, y } = treeCanvas.pan;
+    const zoom = treeCanvas.zoom;
+    const model = detectProvider(settings.model).provider === 'openai' && settings.oai_model || settings.model;
+    const placeholders = Array.from({ length: n }, (_, i) => {
+        const node = createNode(parentNodeId, '', 'ai', model,
+            { x: parent.position.x + 320, y: parent.position.y + i * 80 }, settings);
+        node.loading = true;
+        tree.nodes[node.id] = node;
+        activeGenerations.set(node.id, new AbortController());
+        return node;
+    });
+
+    layoutTree(tree.nodes);
     renderTree();
     showGeneratingUI(true);
+    if (activeGenerations.size === n) clearMobileCompletions();
+    placeholders.forEach(node => addMobileCompletion(node.id));
 
-    // Mobile: show completion previews
-    initMobileCompletions();
-    placeholderIds.forEach(id => addMobileCompletion(id));
-
-    // Generate each sibling
-    const promises = placeholderIds.map((nodeId, index) => {
-        return new Promise(async (resolve) => {
-            const node = appState.tree.nodes[nodeId];
-
-            // Create AbortController for this generation
-            const controller = new AbortController();
-            activeGenerations.set(nodeId, controller);
-
-            try {
-                await streamCompletion(
-                    settings,
-                    prompt,
-                    // onChunk - throttled light update (text only, no DOM rebuild)
-                    (chunk, fullText) => {
-                        node.text = fullText;
-                        updateMobileCompletion(nodeId, fullText);
-                        const now = Date.now();
-                        if (now - lastRenderTime >= RENDER_THROTTLE_MS) {
-                            lastRenderTime = now;
-                            updateLoadingNodes();
-                        }
-                    },
-                    // onDone
-                    (fullText) => {
-                        node.text = fullText;
-                        node.loading = false;
-                        activeGenerations.delete(nodeId);
-                        finishMobileCompletion(nodeId);
-                        if (navigator.vibrate) navigator.vibrate(10);
-                        renderTree();
-                        resolve({ nodeId, success: true });
-                    },
-                    // onError
-                    (error) => {
-                        node.loading = false;
-                        node.error = error.message;
-                        activeGenerations.delete(nodeId);
-                        removeMobileCompletion(nodeId);
-                        renderTree();
-                        resolve({ nodeId, success: false, error: error.message });
-                    },
-                    controller // pass AbortController
-                );
-            } catch (error) {
-                node.loading = false;
-                node.error = error.message;
-                activeGenerations.delete(nodeId);
-                removeMobileCompletion(nodeId);
-                renderTree();
-                resolve({ nodeId, success: false, error: error.message });
+    let firstError;
+    const results = await Promise.all(placeholders.map(async node => {
+        const { signal } = activeGenerations.get(node.id);
+        try {
+            const text = await streamCompletion(settings, prompt, fullText => {
+                if (signal.aborted || tree.nodes[node.id] !== node) return;
+                node.text = fullText;
+                updateMobileCompletion(node.id, fullText);
+                const now = Date.now();
+                if (now - lastRenderTime >= RENDER_THROTTLE_MS) {
+                    lastRenderTime = now;
+                    updateLoadingNodes();
+                }
+            }, signal);
+            if (signal.aborted || tree.nodes[node.id] !== node) return;
+            if (!text) throw new Error('The model returned an empty completion');
+            node.text = text;
+            node.loading = false;
+            finishMobileCompletion(node.id);
+            return node;
+        } catch (error) {
+            if (!signal.aborted) {
+                const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/i.test(settings.model);
+                firstError ??= local && error instanceof TypeError
+                    ? `${error.message}. Check that the local server is running and allows CORS from this page.`
+                    : error.message;
             }
-        });
-    });
-
-    const results = await Promise.all(promises);
-
-    // Clean up empty/error nodes
-    results.forEach(result => {
-        const node = appState.tree.nodes[result.nodeId];
-        if (node) {
-            const text = node.text?.trim() || '';
-            const isRefusal = text.startsWith('Unfortunately,') ||
-                text.startsWith("I'm sorry") ||
-                text.includes('untitled.txt');
-
-            if (!text || node.error || isRefusal) {
-                delete appState.tree.nodes[result.nodeId];
+        } finally {
+            activeGenerations.delete(node.id);
+            if (!signal.aborted && appState.tree === tree) {
+                if (node.loading) {
+                    delete tree.nodes[node.id];
+                    removeMobileCompletion(node.id);
+                }
+                renderTree();
             }
         }
-    });
+    }));
 
-    // Reposition entire tree from root
-    const root = findRoot(appState.tree.nodes);
-    if (root) repositionSiblings(root.id);
-
-    // Show first error if any
-    const firstError = results.find(r => !r.success);
-    if (firstError && firstError.error) {
-        showError(firstError.error);
+    if (appState.tree !== tree) return;
+    showGeneratingUI(activeGenerations.size > 0);
+    if (firstError) showError(firstError);
+    const completed = results.filter(node => node && tree.nodes[node.id] === node);
+    if (tree.nodes[parentNodeId] !== parent) return;
+    if (!completed.length) {
+        layoutTree(tree.nodes);
+        renderTree();
+        return;
     }
 
-    showGeneratingUI(false);
+    if (reroll && completed.length === n) {
+        for (const node of previous) {
+            if (isLeaf(tree.nodes, node.id) && !isConvergence(node)) delete tree.nodes[node.id];
+        }
+        if (!tree.nodes[tree.selected_node_id] || tree.selected_node_id === startSelection) {
+            selectNode(parentNodeId);
+        }
+    }
+    layoutTree(tree.nodes);
     saveTree();
     renderTree();
+    if (tree.selected_node_id === parentNodeId && zoom === treeCanvas.zoom &&
+        x === treeCanvas.pan.x && y === treeCanvas.pan.y) {
+        fitTree(isMobileView() ? completed : [parent, ...completed], treeCanvas.zoom);
+    }
+    return completed[0].id;
 }
 
-// Reposition siblings after generation
-// Only position children where this is their FIRST parent (prevents DAG nodes being positioned multiple times)
-function repositionSiblings(parentNodeId) {
-    const allChildren = getChildren(appState.tree.nodes, parentNodeId);
-    // Filter: only position if this parent is the child's FIRST parent
-    const children = allChildren.filter(c => getParentIds(c)[0] === parentNodeId);
-    if (children.length === 0) return;
-
-    const parent = appState.tree.nodes[parentNodeId];
-    const HORIZONTAL_OFFSET = 320;
-    const VERTICAL_GAP = 30;
-
-    children.sort((a, b) => a.position.y - b.position.y);
-
-    const heights = children.map(child => calculateNodeDimensions(child.text).height);
-    const totalHeight = heights.reduce((sum, h) => sum + h, 0) + (children.length - 1) * VERTICAL_GAP;
-
-    const parentDims = calculateNodeDimensions(parent.text);
-    const parentCenterY = parent.position.y + (parentDims.height / 2);
-
-    let currentCenterY = parentCenterY - (totalHeight / 2) + (heights[0] / 2);
-
-    children.forEach((child, i) => {
-        const childHeight = heights[i];
-        child.position.x = parent.position.x + HORIZONTAL_OFFSET;
-        child.position.y = currentCenterY - (childHeight / 2);
-
-        if (i < children.length - 1) {
-            currentCenterY += (childHeight / 2) + VERTICAL_GAP + (heights[i + 1] / 2);
-        }
-
-        repositionSiblings(child.id);
-    });
-}
-
-// Cancel all active generations
 function cancelAllGenerations() {
-    activeGenerations.forEach((controller) => {
+    for (const [id, controller] of activeGenerations) {
         controller.abort();
-    });
+        delete appState.tree.nodes[id];
+    }
     activeGenerations.clear();
-
-    // Delete loading nodes (they're incomplete/cancelled)
-    const toDelete = [];
-    Object.values(appState.tree.nodes).forEach(node => {
-        if (node.loading) {
-            toDelete.push(node.id);
-        }
-    });
-    toDelete.forEach(id => delete appState.tree.nodes[id]);
-
-    // Reposition tree after deleting nodes
-    const root = findRoot(appState.tree.nodes);
-    if (root) repositionSiblings(root.id);
-
+    layoutTree(appState.tree.nodes);
     showGeneratingUI(false);
     clearMobileCompletions();
     saveTree();
     renderTree();
 }
 
-// Reroll: delete siblings and regenerate
-async function rerollSiblings() {
-    const selectedId = appState.tree.selected_node_id;
-    if (!selectedId) {
-        showError('No node selected');
-        return;
-    }
-
-    const selectedNode = appState.tree.nodes[selectedId];
-    const selectedParentIds = selectedNode ? getParentIds(selectedNode) : [];
-    if (!selectedNode || selectedParentIds.length === 0) {
-        showError('Cannot reroll root node');
-        return;
-    }
-
-    const parentId = selectedParentIds[0];
-    const siblings = getChildren(appState.tree.nodes, parentId);
-
-    // Delete all siblings (including selected)
-    siblings.forEach(sibling => {
-        if (!getChildren(appState.tree.nodes, sibling.id).length) {
-            // Only delete leaves
-            delete appState.tree.nodes[sibling.id];
-        }
-    });
-
-    // Clear selection (use selectNode to properly update path)
-    selectNode(parentId);
-
-    // Regenerate
-    await generateCompletions(parentId);
+function rerollSiblings() {
+    const parentId = appState.tree.selected_path.at(-2);
+    if (!parentId) return showError('Select a branch to reroll');
+    return generateCompletions(parentId, null, true);
 }
 
 // Show/hide generating UI state
@@ -398,6 +235,7 @@ function showGeneratingUI(isGenerating) {
     const generateBtn = document.getElementById('generate-btn');
     const cancelBtn = document.getElementById('cancel-btn');
 
+    document.getElementById('tree-cancel-btn').hidden = !isGenerating;
     if (isGenerating) {
         generateBtn.style.display = 'none';
         cancelBtn.style.display = 'flex';

@@ -55,7 +55,7 @@ function getPathToNode(nodes, nodeId, pathHint = null) {
         let nextParentId;
         if (pathHint) {
             // Find the parent that's in the path hint
-            nextParentId = parentIds.find(pid => pathHint.includes(pid)) || parentIds[0];
+            nextParentId = pathHint.findLast(id => parentIds.includes(id)) || parentIds[0];
         } else {
             nextParentId = parentIds[0];
         }
@@ -66,8 +66,8 @@ function getPathToNode(nodes, nodeId, pathHint = null) {
 }
 
 // Get concatenated text from root to node
-function getFullText(nodes, nodeId) {
-    const path = getPathToNode(nodes, nodeId);
+function getFullText(nodes, nodeId, pathHint = null) {
+    const path = getPathToNode(nodes, nodeId, pathHint);
     return path.map(n => n.text || '').join('');
 }
 
@@ -76,17 +76,17 @@ function getChildren(nodes, nodeId) {
     return Object.values(nodes).filter(n => getParentIds(n).includes(nodeId));
 }
 
-// Get all descendants of a node (recursive)
 function getDescendants(nodes, nodeId) {
-    const descendants = [];
-    const children = getChildren(nodes, nodeId);
-
-    children.forEach(child => {
-        descendants.push(child);
-        descendants.push(...getDescendants(nodes, child.id));
-    });
-
-    return descendants;
+    const descendants = new Set();
+    function visit(id) {
+        for (const child of getChildren(nodes, id)) {
+            if (descendants.has(child)) continue;
+            descendants.add(child);
+            visit(child.id);
+        }
+    }
+    visit(nodeId);
+    return [...descendants];
 }
 
 // Check if node is a leaf (has no children)
@@ -151,17 +151,13 @@ function addNode(nodes, parentId, text, type = 'human', model = null) {
     return node;
 }
 
-// Delete node and all descendants
+// A merged continuation survives as long as another parent reaches it.
 function deleteNode(nodes, nodeId) {
-    const descendants = getDescendants(nodes, nodeId);
-
-    // Delete descendants first
-    descendants.forEach(d => {
-        delete nodes[d.id];
-    });
-
-    // Delete the node itself
     delete nodes[nodeId];
+    for (const child of getChildren(nodes, nodeId)) {
+        removeParentFromNode(child, nodeId);
+        if (isRoot(child)) deleteNode(nodes, child.id);
+    }
 }
 
 // Add a parent to a node (for creating convergence points)
@@ -301,7 +297,7 @@ function calculateVisibleNodes(focusedNodeId, nodes, pathHint = null) {
         // Use pathHint to find which parent we came from, fallback to first
         let activeParentId = focusedParentIds[0];
         if (pathHint && pathHint.length > 0) {
-            const pathParent = focusedParentIds.find(pid => pathHint.includes(pid));
+            const pathParent = pathHint.findLast(id => focusedParentIds.includes(id));
             if (pathParent) activeParentId = pathParent;
         }
         Object.values(nodes).forEach(node => {
@@ -346,7 +342,7 @@ function calculateVisibleNodes(focusedNodeId, nodes, pathHint = null) {
         // Use pathHint to find which parent to follow, fallback to first
         let parentId = currentParentIds[0];
         if (pathHint && pathHint.length > 0) {
-            const pathParent = currentParentIds.find(pid => pathHint.includes(pid));
+            const pathParent = pathHint.findLast(id => currentParentIds.includes(id));
             if (pathParent) parentId = pathParent;
         }
         const parent = nodes[parentId];
@@ -359,7 +355,7 @@ function calculateVisibleNodes(focusedNodeId, nodes, pathHint = null) {
             // Find active grandparent from path
             let activeGrandparentId = parentParentIds[0];
             if (pathHint && pathHint.length > 0) {
-                const pathGrandparent = parentParentIds.find(pid => pathHint.includes(pid));
+                const pathGrandparent = pathHint.findLast(id => parentParentIds.includes(id));
                 if (pathGrandparent) activeGrandparentId = pathGrandparent;
             }
             Object.values(nodes).forEach(node => {
@@ -377,69 +373,84 @@ function calculateVisibleNodes(focusedNodeId, nodes, pathHint = null) {
     return visible;
 }
 
-// Autoformat tree layout
 function autoformatTree(nodes) {
-    const root = findRoot(nodes);
-    if (!root) return;
-
-    // Reset all manual positioning
-    Object.values(nodes).forEach(node => {
-        delete node.manually_positioned;
-    });
-
-    root.position = { x: 100, y: 200 };
-    formatNodeAndChildren(nodes, root.id);
+    for (const node of Object.values(nodes)) delete node.manually_positioned;
+    layoutTree(nodes, true);
 }
 
-// Only position children where this is their FIRST parent (prevents DAG nodes being positioned multiple times)
-function formatNodeAndChildren(nodes, nodeId) {
-    const parent = nodes[nodeId];
-    const allChildren = getChildren(nodes, nodeId);
-    // Filter: only position if this parent is the child's FIRST parent
-    const children = allChildren.filter(c => getParentIds(c)[0] === nodeId);
+// Each subtree reserves the height of its widest vertical stack of siblings.
+function layoutTree(nodes, reset = false) {
+    const children = new Map();
+    for (const node of Object.values(nodes)) {
+        const parent = getParentIds(node)[0];
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(node);
+    }
 
-    if (children.length === 0) return;
+    function measure(node) {
+        const branches = (children.get(node.id) || []).sort((a, b) => a.position.y - b.position.y).map(measure);
+        const height = calculateNodeDimensions(node.text).height;
+        const stack = branches.reduce((sum, branch) => sum + branch.space + 30, 0) - 30;
+        return { node, branches, height, stack, space: Math.max(height, stack) };
+    }
 
-    const HORIZONTAL_OFFSET = 320;
-    const VERTICAL_GAP = 30;
-
-    children.sort((a, b) => a.position.y - b.position.y);
-
-    const parentDims = calculateNodeDimensions(parent.text);
-    const parentCenterY = parent.position.y + (parentDims.height / 2);
-
-    const heights = children.map(child => calculateNodeDimensions(child.text).height);
-    const totalHeight = heights.reduce((sum, h) => sum + h, 0) + (children.length - 1) * VERTICAL_GAP;
-
-    let currentCenterY = parentCenterY - (totalHeight / 2) + (heights[0] / 2);
-
-    children.forEach((child, i) => {
-        const childHeight = heights[i];
-        child.position.x = parent.position.x + HORIZONTAL_OFFSET;
-        child.position.y = currentCenterY - (childHeight / 2);
-
-        if (i < children.length - 1) {
-            currentCenterY += (childHeight / 2) + VERTICAL_GAP + (heights[i + 1] / 2);
+    function place({ node, branches, height, stack }, x, center) {
+        if (!node.manually_positioned) node.position = { x, y: center - height / 2 };
+        let y = node.position.y + (height - stack) / 2;
+        for (const branch of branches) {
+            place(branch, node.position.x + 320, y + branch.space / 2);
+            y += branch.space + 30;
         }
+    }
 
-        formatNodeAndChildren(nodes, child.id);
-    });
+    let y = 200;
+    for (const root of findRoots(nodes)) {
+        const tree = measure(root);
+        place(tree, reset ? 100 : root.position.x, reset ? y + tree.space / 2 : root.position.y + tree.height / 2);
+        y += tree.space + 30;
+    }
 }
 
 // Export tree to JSON
 function exportTree(tree) {
-    return JSON.stringify(tree, null, 2);
+    return JSON.stringify(treeSnapshot(tree), null, 2);
+}
+
+// A stream cannot be resumed by reload, import or undo.
+function treeSnapshot(tree) {
+    if (!activeGenerations.size) return tree;
+    const nodes = Object.fromEntries(Object.entries(tree.nodes).filter(([, node]) => !node.loading));
+    return { ...tree, nodes };
 }
 
 // Import tree from JSON
 function importTree(jsonString) {
-    try {
-        const tree = JSON.parse(jsonString);
-        if (!tree.nodes || typeof tree.nodes !== 'object') {
-            throw new Error('Invalid tree format: missing nodes object');
+    const tree = JSON.parse(jsonString);
+    const nodes = tree?.nodes;
+    if (!nodes || typeof nodes !== 'object' || Array.isArray(nodes)) throw new Error('Missing nodes object');
+
+    const visited = new Set(), visiting = new Set();
+    function validate(id) {
+        if (visited.has(id)) return;
+        if (visiting.has(id)) throw new Error('Circular parent link');
+        const node = nodes[id];
+        if (!node || node.id !== id || typeof node.text !== 'string' ||
+            !Number.isFinite(node.position?.x) || !Number.isFinite(node.position?.y)) {
+            throw new Error('Invalid or missing node: ' + id);
         }
-        return tree;
-    } catch (e) {
-        throw new Error('Failed to parse tree JSON: ' + e.message);
+        visiting.add(id);
+        for (const parent of getParentIds(node)) validate(parent);
+        visiting.delete(id);
+        visited.add(id);
     }
+    for (const id of Object.keys(nodes)) validate(id);
+    for (const node of Object.values(nodes)) {
+        if (!node.loading) continue;
+        if (!node.text && isLeaf(nodes, node.id)) delete nodes[node.id];
+        else node.loading = false;
+    }
+    if (!Object.hasOwn(nodes, tree.selected_node_id)) tree.selected_node_id = findRoot(nodes)?.id ?? null;
+    const hint = Array.isArray(tree.selected_path) ? tree.selected_path : [];
+    tree.selected_path = getPathToNode(nodes, tree.selected_node_id, hint).map(n => n.id);
+    return tree;
 }

@@ -12,8 +12,6 @@ let editorState = {
     liveSplitMode: false,  // Whether we're in live-split mode
     liveSplitNodeId: null, // The visible node being edited in live-split
     liveSplitHiddenId: null, // The hidden child accumulating deleted chars
-    // Cursor focus (separate from view focus)
-    cursorNodeId: null,    // Node where cursor/typing goes (may differ from selected_node_id)
     inlineEditNodeId: null // Node in inline edit mode (append instead of branch)
 };
 
@@ -47,181 +45,68 @@ function debouncedSave() {
     saveDebounceTimer = setTimeout(() => saveTree(), SAVE_DEBOUNCE_MS);
 }
 
-// Push current tree state to undo stack (call before making changes)
-function pushUndoState() {
-    const snapshot = JSON.stringify(appState.tree);
-    // Avoid duplicate consecutive states
-    if (undoStack.length > 0 && undoStack[undoStack.length - 1] === snapshot) return;
-    undoStack.push(snapshot);
+function historyEntry(cursor = getCursorPosition(document.getElementById('editor'))) {
+    return { tree: JSON.stringify(treeSnapshot(appState.tree)), cursor };
+}
+
+function pushUndoState(cursor) {
+    const entry = historyEntry(cursor);
+    if (undoStack.at(-1)?.tree === entry.tree) return;
+    undoStack.push(entry);
     if (undoStack.length > MAX_UNDO_STATES) undoStack.shift();
-    redoStack = []; // clear redo on new action
+    redoStack = [];
 }
 
-function undo() {
-    if (undoStack.length === 0) return;
-    // Save current state for redo
-    redoStack.push(JSON.stringify(appState.tree));
-    // Restore previous state
-    const snapshot = undoStack.pop();
-    appState.tree = JSON.parse(snapshot);
+function restoreHistory(from, to) {
+    if (!from.length) return;
+    to.push(historyEntry());
+    if (activeGenerations.size) cancelAllGenerations();
+    exitLiveSplitMode();
+    editorState.inlineEditNodeId = null;
+    clearMobileCompletions();
+    const entry = from.pop();
+    appState.tree = JSON.parse(entry.tree);
     renderTree();
     updateEditor(true);
+    if (document.activeElement === document.getElementById('editor')) placeCursorAtPosition(entry.cursor);
     saveTree();
 }
 
-function redo() {
-    if (redoStack.length === 0) return;
-    // Save current state for undo
-    undoStack.push(JSON.stringify(appState.tree));
-    // Restore next state
-    const snapshot = redoStack.pop();
-    appState.tree = JSON.parse(snapshot);
-    renderTree();
-    updateEditor(true);
-    saveTree();
-}
+function undo() { restoreHistory(undoStack, redoStack); }
+function redo() { restoreHistory(redoStack, undoStack); }
 
-// Split node at current cursor position (for split button)
+// Keep the original suffix and its descendants on a separate branch.
 function splitAtCursor() {
-    const editor = document.getElementById('editor');
-    if (!editor) return;
-
-    // Preserve scroll position
-    const scrollTop = editor.scrollTop;
-
-    const selection = window.getSelection();
-    if (!selection.rangeCount) return;
-
-    const range = selection.getRangeAt(0);
-    const cursorPos = getAbsoluteOffset(editor, range.startContainer, range.startOffset);
-
-    // Don't split at position 0 or at the very end
-    const totalLen = editorState.segments.reduce((sum, s) => sum + (s.text?.length || 0), 0);
-    if (cursorPos <= 0 || cursorPos >= totalLen) {
-        console.log('[editor] splitAtCursor: cannot split at boundary', { cursorPos, totalLen });
-        return;
-    }
-
-    console.log('[editor] splitAtCursor at position:', cursorPos);
-
-    // Save state for undo
+    const position = getCursorPosition(document.getElementById('editor'));
+    const segment = editorState.segments.find(s => s.start < position && position <= s.end);
+    if (!segment || position >= editorState.segments.at(-1).end) return;
     pushUndoState();
-
-    // Use branching edit with no delete and no insert - just split
-    handleBranchingEdit(cursorPos, 0, '');
-
-    // Refresh, reformat, and re-render
-    refreshSegments();
-    autoformatTree(appState.tree.nodes);
+    exitLiveSplitMode();
+    editorState.inlineEditNodeId = null;
+    const nodes = appState.tree.nodes;
+    const node = nodes[segment.nodeId];
+    if (position < segment.end) {
+        splitSegment(segment, position);
+        layoutTree(nodes);
+    }
+    updateSelectedNode(node.id);
     saveTree();
     renderTree();
     updateEditor(true);
-
-    // Restore scroll position
-    editor.scrollTop = scrollTop;
-
-    // Place cursor at the split point (end of the branch point node)
-    const branchPointLen = editorState.segments.reduce((sum, s) => sum + (s.text?.length || 0), 0);
-    placeCursorAtPosition(branchPointLen);
+    if (document.activeElement === document.getElementById('editor')) placeCursorAtPosition(position);
 }
 
-// Generate from cursor position - splits first if cursor is not at end
-// When n=1, auto-selects the result like continue
-async function generateFromCursor() {
-    const editor = document.getElementById('editor');
-    const selectedId = appState.tree.selected_node_id;
-
-    if (!selectedId) {
-        showError('No node selected');
-        return;
-    }
-
-    // Get cursor position and total length
-    let cursorPos = 0;
-    const totalLen = editorState.segments.reduce((sum, s) => sum + (s.text?.length || 0), 0);
-
-    if (editor) {
-        const selection = window.getSelection();
-        if (selection.rangeCount > 0) {
-            const range = selection.getRangeAt(0);
-            cursorPos = getAbsoluteOffset(editor, range.startContainer, range.startOffset);
-        }
-    }
-
-    // If cursor is not at the end, split first
-    if (cursorPos > 0 && cursorPos < totalLen) {
-        console.log('[editor] generateFromCursor: splitting at', cursorPos, 'of', totalLen);
-        pushUndoState();
-        handleBranchingEdit(cursorPos, 0, '');
-        refreshSegments();
-        autoformatTree(appState.tree.nodes);
-        saveTree();
-        renderTree();
-        updateEditor(true);
-    }
-
-    // Generate from the (possibly new) selected node
-    const generateFromId = appState.tree.selected_node_id;
-    if (generateFromId) {
-        const n = parseInt(document.getElementById('siblings-input').value) || 3;
-        await generateCompletions(generateFromId);
-
-        // When n=1, auto-select the result like continue
-        if (n === 1) {
-            const children = getChildren(appState.tree.nodes, generateFromId);
-            if (children.length > 0) {
-                const newestChild = children[children.length - 1];
-                selectNode(newestChild.id);
-            }
-        }
-    }
-}
-
-// Continue from cursor - splits first if needed, generates single completion, selects it
-async function continueFromCursor() {
-    const editor = document.getElementById('editor');
-    const selectedId = appState.tree.selected_node_id;
-
-    if (!selectedId) {
-        showError('No node selected');
-        return;
-    }
-
-    // Get cursor position and total length
-    let cursorPos = 0;
-    const totalLen = editorState.segments.reduce((sum, s) => sum + (s.text?.length || 0), 0);
-
-    if (editor) {
-        const selection = window.getSelection();
-        if (selection.rangeCount > 0) {
-            const range = selection.getRangeAt(0);
-            cursorPos = getAbsoluteOffset(editor, range.startContainer, range.startOffset);
-        }
-    }
-
-    // If cursor is not at the end, split first
-    if (cursorPos > 0 && cursorPos < totalLen) {
-        console.log('[editor] continueFromCursor: splitting at', cursorPos, 'of', totalLen);
-        pushUndoState();
-        handleBranchingEdit(cursorPos, 0, '');
-        refreshSegments();
-        autoformatTree(appState.tree.nodes);
-        saveTree();
-        renderTree();
-        updateEditor(true);
-    }
-
-    // Generate single completion from the (possibly new) selected node
-    const generateFromId = appState.tree.selected_node_id;
-    if (generateFromId) {
-        await generateCompletions(generateFromId, 1);
-        // Select the spawned node and update editor
-        const children = getChildren(appState.tree.nodes, generateFromId);
-        if (children.length > 0) {
-            const newestChild = children[children.length - 1];
-            selectNode(newestChild.id);
-            updateEditor(true);
-        }
+async function generateFromCursor(count = integerSetting('siblings-input')) {
+    if (!appState.tree.selected_node_id) return showError('Type a seed in the editor first');
+    splitAtCursor();
+    const parentId = appState.tree.selected_node_id;
+    const resultId = await generateCompletions(parentId, count);
+    if (count === 1 && resultId && appState.tree.selected_node_id === parentId) {
+        selectNode(resultId);
+        clearMobileCompletions();
+        const editor = document.getElementById('editor');
+        if (document.activeElement === editor) placeCursorAtPosition(editorState.segments.at(-1)?.end ?? 0);
+        editor.scrollTop = editor.scrollHeight;
     }
 }
 
@@ -233,7 +118,6 @@ function debouncedRenderTree() {
 // Exit live-split mode (called on type, paste, click elsewhere)
 function exitLiveSplitMode() {
     if (editorState.liveSplitMode) {
-        console.log('[editor] exiting live-split mode');
         editorState.liveSplitMode = false;
         editorState.liveSplitNodeId = null;
         editorState.liveSplitHiddenId = null;
@@ -244,7 +128,7 @@ function exitLiveSplitMode() {
 // Returns true if handled (in live-split mode), false otherwise
 function handleLiveSplitBackspace(position) {
     const nodes = appState.tree.nodes;
-    const segment = findSegmentAtPosition(position);
+    const segment = findSegmentAtPosition(position - 1);
     if (!segment) return false;
 
     const node = nodes[segment.nodeId];
@@ -263,45 +147,25 @@ function handleLiveSplitBackspace(position) {
 
     // Get the character being deleted
     const deletedChar = node.text[offsetInNode - 1];
-    const beforeText = node.text.substring(0, offsetInNode - 1);
-    const afterText = node.text.substring(offsetInNode);
-    const newText = beforeText + afterText;
-
-    // Special case: backspacing whitespace at AI node boundary (offset 1) - just edit silently
-    // Don't create live-split structure for simple boundary cleanup
-    if (node.type === 'ai' && offsetInNode === 1 && /\s/.test(deletedChar)) {
-        console.log('[editor] AI boundary whitespace: silent edit');
-        node.text = newText;
-        return true;
-    }
+    const newText = node.text.slice(0, offsetInNode - 1);
 
     // SPEC 2.2b: If this backspace would EMPTY a human node with children,
     // use destructive behavior (children reparent to grandparent, node deleted)
     // The char is lost, NOT preserved in hidden child
     if (node.type === 'human' && children.length > 0 && !newText) {
-        console.log('[editor] human-with-children empties: using 2.2b behavior (destructive)');
         editorState.structureChanged = true;
         exitLiveSplitMode();
 
         const nodeParentIds = getParentIds(node);
 
-        // Reparent children to grandparent
-        children.forEach(child => {
-            child.parent_ids = nodeParentIds.length > 0 ? [...nodeParentIds] : [];
-        });
-
-        // Update selection to parent (or first child if root)
-        if (nodeParentIds.length > 0) {
-            updateSelectedNode(nodeParentIds[0]);
+        const parentId = appState.tree.selected_path.at(-2) ?? nodeParentIds[0];
+        if (parentId) {
+            deleteNodePreserveChildren(nodes, node.id);
+            updateSelectedNode(parentId);
         } else {
-            // Root empties - promote first child to root
-            const firstChild = children[0];
-            firstChild.parent_ids = [];
-            updateSelectedNode(firstChild.id);
+            node.text = '';
+            updateSelectedNode(node.id);
         }
-
-        // Delete the empty node
-        delete nodes[node.id];
         return true;
     }
 
@@ -318,7 +182,6 @@ function handleLiveSplitBackspace(position) {
                 handleEmptyLiveSplitNode(node, hiddenNode);
             }
 
-            console.log('[editor] live-split continue: prepended', JSON.stringify(deletedChar), 'to hidden, now:', hiddenNode.text);
             editorState.structureChanged = true;
             return true;
         }
@@ -331,8 +194,6 @@ function handleLiveSplitBackspace(position) {
     node.text = newText;
 
     // Create hidden child with the deleted char
-    const existingChildren = getChildren(nodes, node.id);
-
     const hiddenChild = createNode(node.id, deletedChar, node.type, node.model, {
         x: node.position.x + 320,
         y: node.position.y
@@ -343,17 +204,12 @@ function handleLiveSplitBackspace(position) {
     });
     nodes[hiddenChild.id] = hiddenChild;
 
-    // Reparent existing children to hidden child
-    existingChildren.forEach(child => {
-        child.parent_ids = [hiddenChild.id];
-    });
+    for (const child of children) replaceParent(child, node.id, hiddenChild.id);
 
     // Enter live-split mode
     editorState.liveSplitMode = true;
     editorState.liveSplitNodeId = node.id;
     editorState.liveSplitHiddenId = hiddenChild.id;
-
-    console.log('[editor] entered live-split mode: visible=', node.id, 'hidden=', hiddenChild.id, 'char=', deletedChar);
 
     // If AI node empties after first backspace, handle specially
     if (!node.text && node.type === 'ai') {
@@ -363,30 +219,27 @@ function handleLiveSplitBackspace(position) {
     return true;
 }
 
-// Handle when a live-split node empties (selection moves to parent, mode continues)
+// A backspace crossing a model boundary starts a fresh live split.
 function handleEmptyLiveSplitNode(emptyNode, hiddenNode) {
     const nodes = appState.tree.nodes;
     const emptyNodeParentIds = getParentIds(emptyNode);
-    console.log('[editor] live-split node emptied:', emptyNode.id);
 
     if (emptyNodeParentIds.length > 0) {
         // Reparent hidden child to grandparent
         hiddenNode.parent_ids = [...emptyNodeParentIds];
 
-        // Update selection to parent
-        updateSelectedNode(emptyNodeParentIds[0]);
-
-        // Update live-split to track parent
-        editorState.liveSplitNodeId = emptyNodeParentIds[0];
+        // The next backspace starts a separate hidden span with its own model.
+        updateSelectedNode(appState.tree.selected_path.at(-2) ?? emptyNodeParentIds[0]);
+        exitLiveSplitMode();
 
         // Delete the empty node
         delete nodes[emptyNode.id];
     } else {
-        // Root node emptied - promote hidden child to root
-        hiddenNode.parent_ids = [];
-        updateSelectedNode(hiddenNode.id);
+        // Keep the model text available when the last character is removed.
+        const root = humanChild(null, '');
+        hiddenNode.parent_ids = [root.id];
+        updateSelectedNode(root.id);
 
-        // Exit live-split since we're now on the hidden branch
         exitLiveSplitMode();
 
         // Delete the empty root
@@ -406,6 +259,7 @@ function initEditor() {
     editor.addEventListener('input', handleEditorInput);
 
     // Paste/drop handlers - plain text only
+    editor.addEventListener('cut', handleEditorCut);
     editor.addEventListener('paste', handleEditorPaste);
     editor.addEventListener('dragover', handleEditorDragover);
     editor.addEventListener('drop', handleEditorDrop);
@@ -427,19 +281,38 @@ function initEditor() {
 // Capture selection before input for accurate replace detection
 function handleEditorBeforeInput(e) {
     const editor = e.target;
-    const selection = window.getSelection();
-    if (selection.rangeCount > 0) {
-        const range = selection.getRangeAt(0);
-        editorState.selectionStart = getAbsoluteOffset(editor, range.startContainer, range.startOffset);
-        editorState.selectionEnd = getAbsoluteOffset(editor, range.endContainer, range.endOffset);
-        const selLen = editorState.selectionEnd - editorState.selectionStart;
-        if (selLen > 0) {
-            console.log('[editor] beforeinput captured selection:', editorState.selectionStart, '-', editorState.selectionEnd, '(len:', selLen + ')');
-        }
-    } else {
-        editorState.selectionStart = 0;
-        editorState.selectionEnd = 0;
+    if (e.inputType === 'historyUndo' || e.inputType === 'historyRedo') {
+        e.preventDefault();
+        if (e.inputType === 'historyUndo') undo();
+        else redo();
+        return;
     }
+    if (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') {
+        e.preventDefault();
+        insertTextAtCursor('\n');
+        return;
+    }
+    const range = editorRange(editor);
+    editorState.selectionStart = range?.start ?? 0;
+    editorState.selectionEnd = range?.end ?? 0;
+    if (range && range.start !== range.end && e.cancelable && !e.isComposing &&
+        (e.inputType?.startsWith('delete') || (e.inputType === 'insertText' && e.data != null))) {
+        e.preventDefault();
+        applyEditorEdit(range.start, range.end, e.inputType === 'insertText' ? e.data : '');
+    }
+}
+
+function editorRange(editor) {
+    const selection = window.getSelection();
+    if (!selection.rangeCount) return null;
+    const range = selection.getRangeAt(0);
+    if (!editor.contains(range.commonAncestorContainer)) return null;
+    // The trailing caret placeholder is outside the document text.
+    const length = editorState.segments.at(-1)?.end ?? 0;
+    return {
+        start: Math.min(length, getAbsoluteOffset(editor, range.startContainer, range.startOffset)),
+        end: Math.min(length, getAbsoluteOffset(editor, range.endContainer, range.endOffset))
+    };
 }
 
 // Update editor to show text for selected node
@@ -462,39 +335,13 @@ function updateEditor(skipCursorRestore = false) {
         editorState.segments = [];
         editorState.isUpdating = false;
         // Keep focus so user can type to create new root
-        editor.focus();
+        if (!isMobileView()) editor.focus();
         return;
     }
 
     editorState.nodeId = selectedId;
 
-    // Get path from root to selected node (use stored path as hint for DAG navigation)
-    const pathHint = appState.tree.selected_path || [];
-    const path = getPathToNode(appState.tree.nodes, selectedId, pathHint);
-
-    // Build segments for color-coded display
-    editorState.segments = [];
-    let position = 0;
-
-    path.forEach(node => {
-        // Normalize text to ensure consistent positions (handles imported \r\n)
-        const text = (node.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        if (text) {
-            editorState.segments.push({
-                nodeId: node.id,
-                start: position,
-                end: position + text.length,
-                text: text,
-                type: node.type,
-                model: node.model,
-                temperature: node.temperature,
-                min_p: node.min_p,
-                max_tokens: node.max_tokens
-            });
-            position += text.length;
-        }
-    });
-
+    refreshSegments();
     // Render with color-coded spans
     renderEditorContent(editor, editorState.segments);
 
@@ -507,43 +354,19 @@ function renderEditorContent(editor, segments) {
     const selection = window.getSelection();
     let cursorOffset = 0;
 
-    if (selection.rangeCount > 0) {
-        const range = selection.getRangeAt(0);
-        cursorOffset = getAbsoluteOffset(editor, range.startContainer, range.startOffset);
-    }
+    if (!editorState.skipCursorRestore && selection.rangeCount > 0) cursorOffset = getCursorPosition(editor);
 
-    // Build HTML
-    let html = '';
-
-    segments.forEach(segment => {
-        const colorClass = segment.type === 'human'
-            ? 'text-human'
-            : `text-model-${getModelColorIndex(segment.model)}`;
-
-        const tooltip = segment.type === 'human' ? 'human'
+    editor.replaceChildren();
+    for (const segment of segments) {
+        const span = document.createElement('span');
+        span.dataset.nodeId = segment.nodeId;
+        span.style.color = segment.type === 'human' ? 'var(--color-human)' : getModelColor(segment.model);
+        span.title = segment.type === 'human' ? 'human'
             : `${segment.model || 'unknown'}\ntemp: ${segment.temperature ?? '?'}, min_p: ${segment.min_p ?? '?'}, max: ${segment.max_tokens ?? '?'}`;
-
-        const escapedText = escapeHtml(segment.text);
-        html += `<span class="${colorClass}" data-node-id="${segment.nodeId}" title="${tooltip}">${escapedText}</span>`;
-    });
-
-    // Add zero-width space at the very end if content ends with a newline
-    // This allows cursor to be positioned after trailing newline for text insertion
-    if (html.endsWith('</span>') && segments.length > 0 && segments[segments.length - 1].text.endsWith('\n')) {
-        html += '\u200B';
+        span.textContent = segment.text;
+        editor.appendChild(span);
     }
-
-    editor.innerHTML = html || '';
-
-    // If cursorNodeId is set, position cursor at end of that node's segment (not end of doc)
-    if (editorState.cursorNodeId) {
-        const cursorSegment = segments.find(s => s.nodeId === editorState.cursorNodeId);
-        if (cursorSegment) {
-            restoreCursorPosition(editor, cursorSegment.end);
-            editorState.skipCursorRestore = false;
-            return;
-        }
-    }
+    if (segments.at(-1)?.text.endsWith('\n')) editor.append('\u200B');
 
     // Restore cursor position (unless skipped due to tree structure change)
     if (!editorState.skipCursorRestore && cursorOffset > 0 && document.activeElement === editor) {
@@ -567,896 +390,223 @@ function handleEditorInput(e) {
         cursorAfterInput = getAbsoluteOffset(editor, range.startContainer, range.startOffset);
     }
 
-    // Get text from DOM using innerText (handles BR correctly)
-    // Normalize: strip ZWS (cursor positioning only), NBSP to space, line endings
-    let newText = (editor.innerText || '').replace(/\u200B/g, '').replace(/\u00A0/g, ' ').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    let oldText = editorState.segments.map(s => s.text).join('').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    // Enter and paste insert literal newlines. Browsers add a placeholder <br> on deletion.
+    const oldText = editorState.segments.map(s => s.text).join('');
+    let newText = editor.textContent.replace(/\r\n?/g, '\n');
+    if (oldText.endsWith('\n') && newText.endsWith('\u200B')) newText = newText.slice(0, -1);
 
-    // Browser adds exactly ONE trailing newline artifact after BRs for cursor positioning
-    // Only strip 1 from newText if it has MORE trailing newlines than oldText
-    const countTrailingNewlines = s => { let c = 0; for (let i = s.length - 1; i >= 0 && s[i] === '\n'; i--) c++; return c; };
-    const oldTrailing = countTrailingNewlines(oldText);
-    const newTrailing = countTrailingNewlines(newText);
-    if (newTrailing > oldTrailing) {
-        // Strip exactly 1 (the browser artifact)
-        newText = newText.slice(0, -1);
-    }
-
-    // Debug: detect large text mismatch
-    if (Math.abs(newText.length - oldText.length) > 100) {
-        console.warn('[editor] Large text delta detected:', {
-            oldLen: oldText.length,
-            newLen: newText.length,
-            delta: newText.length - oldText.length,
-            segments: editorState.segments.length,
-            selectedId: appState.tree.selected_node_id
-        });
-    }
-
-    // Find what changed
-    const changes = findChanges(oldText, newText);
-
-    // Fix character collision in diff: when inserted/replaced char matches existing char,
-    // diff reports wrong position. Use cursor/selection to find true location.
-    if (changes.type === 'insert' && cursorAfterInput > 0) {
-        // For inserts: cursor is right AFTER inserted text
-        const trueStart = cursorAfterInput - changes.text.length;
-        if (trueStart >= 0 && trueStart !== changes.start) {
-            console.log('[editor] correcting insert position from', changes.start, 'to', trueStart, '(cursor at', cursorAfterInput + ')');
-            changes.start = trueStart;
+    const {selectionStart, selectionEnd} = editorState;
+    const insertedLength = newText.length - oldText.length + selectionEnd - selectionStart;
+    if (insertedLength >= 0 && newText.startsWith(oldText.slice(0, selectionStart)) &&
+        newText.slice(selectionStart + insertedLength) === oldText.slice(selectionEnd)) {
+        if (oldText !== newText || selectionEnd !== selectionStart) {
+            applyEditorEdit(selectionStart, selectionEnd, newText.slice(selectionStart, selectionStart + insertedLength), true);
         }
-    } else if (changes.type === 'replace' || changes.type === 'delete') {
-        // For replacements/deletes: use captured selection from beforeinput event
-        // Note: a "delete" might actually be a replace where typed char matched deleted char
-        const selectionLength = editorState.selectionEnd - editorState.selectionStart;
+        return;
+    }
 
-        if (selectionLength > 0) {
-            // User had a selection - this is a replace operation
-            const typedLength = newText.length - oldText.length + selectionLength;
-            const trueInsertText = typedLength > 0
-                ? newText.substring(editorState.selectionStart, editorState.selectionStart + typedLength)
-                : '';
+    // A collapsed backspace/delete can remove a whole grapheme or word.
+    const deleted = oldText.length - newText.length;
+    if (deleted > 0 && oldText.slice(0, cursorAfterInput) + oldText.slice(cursorAfterInput + deleted) === newText) {
+        applyEditorEdit(cursorAfterInput, cursorAfterInput + deleted, '', true);
+        return;
+    }
 
-            // Check if we need to correct anything
-            const needsCorrection = changes.type === 'delete' ||
-                                   changes.start !== editorState.selectionStart ||
-                                   (changes.type === 'replace' && changes.deleteCount !== selectionLength);
+    // Autocorrect and composition can replace text outside the captured selection.
+    let start = 0, end = oldText.length, after = newText.length;
+    while (start < end && start < after && oldText[start] === newText[start]) start++;
+    while (end > start && after > start && oldText[end - 1] === newText[after - 1]) {
+        end--;
+        after--;
+    }
+    applyEditorEdit(start, end, newText.slice(start, after), true);
+}
 
-            if (needsCorrection) {
-                console.log('[editor] correcting', changes.type, '→ replace: start', changes.start, '→', editorState.selectionStart,
-                            ', deleteCount', changes.deleteCount || changes.count, '→', selectionLength,
-                            ', insertText "' + (changes.insertText || '') + '" → "' + trueInsertText + '"');
-                changes.type = 'replace';
-                changes.start = editorState.selectionStart;
-                changes.deleteCount = selectionLength;
-                changes.insertText = trueInsertText;
-                delete changes.count; // Remove delete-style count if present
+// All offsets refer to the selected path before the edit, in UTF-16 code units.
+function applyEditorEdit(start, end, text, fromDOM = false) {
+    if (start === end && !text) return;
+    const {nodes, selected_node_id: selectedId} = appState.tree;
+    const segments = editorState.segments;
+    const length = segments.at(-1)?.end ?? 0;
+    pushUndoState(fromDOM ? editorState.selectionStart : start);
+    editorState.structureChanged = false;
+    const backspace = fromDOM && !text && start === end - 1 &&
+        editorState.selectionStart === end && editorState.selectionEnd === end;
+
+    if (backspace && end === length && handleLiveSplitBackspace(end)) {
+        editorState.structureChanged = true;
+    } else {
+        exitLiveSplitMode();
+        if (start !== end) editorState.inlineEditNodeId = null;
+        if (start === 0 && end === length && (length || !selectedId)) {
+            // Select-all replaces the entire tree, including unselected branches (spec 6).
+            appState.tree.nodes = {};
+            editorState.inlineEditNodeId = null;
+            const root = text ? createNode(null, text, 'human', null, { x: 100, y: 200 }) : null;
+            if (root) appState.tree.nodes[root.id] = root;
+            updateSelectedNode(root?.id);
+            editorState.structureChanged = true;
+            if (root) panToNode(root.id);
+        } else if (start === end) {
+            insertIntoPath(start, text);
+        } else {
+            const first = findSegmentAtPosition(start);
+            const node = nodes[first.nodeId];
+            const whole = start === first.start && end === first.end;
+            if (backspace && node.type === 'ai' && start === first.start && !whole && /^\s/.test(first.text)) {
+                // A single backspace can trim leading model whitespace without forking.
+                node.text = first.text.slice(1);
+                editorState.structureChanged = true;
+            } else if (node.type === 'human' && end <= first.end && !whole && !isConvergence(node)) {
+                node.text = first.text.slice(0, start - first.start) + text + first.text.slice(end - first.start);
+            } else if (node.type === 'human' && whole && !text && removeHumanBridge(node)) {
+                editorState.structureChanged = true;
+            } else {
+                branchSelection(start, end, text);
             }
         }
     }
 
-
-    if (changes.type === 'none') return;
-
-    // Save state for undo before making changes
-    pushUndoState();
-
-    // Track node count before to detect structure changes
-    const nodeCountBefore = Object.keys(appState.tree.nodes).length;
-    editorState.structureChanged = false;
-
-    // Apply changes to tree
-    applyChangesToTree(changes, oldText, newText);
-
-    // Check if structure changed
-    const nodeCountAfter = Object.keys(appState.tree.nodes).length;
-    const structureChanged = editorState.structureChanged || nodeCountBefore !== nodeCountAfter;
-
-    // Update segments to match tree
     refreshSegments();
-    const newTotalLen = editorState.segments.reduce((sum, s) => sum + (s.text?.length || 0), 0);
-    console.log('[editor] after refresh, segment total len:', newTotalLen, 'expected (old + change):', oldText.length + (changes.type === 'insert' ? changes.text.length : changes.type === 'delete' ? -changes.count : changes.insertText.length - changes.deleteCount));
-
-    // Debounced save and tree render
+    if (editorState.structureChanged) layoutTree(appState.tree.nodes);
+    if (!fromDOM || editorState.structureChanged || segments.some(s => s.end === start) || text.includes('\n') ||
+        segments.at(-1)?.text.endsWith('\n') || editorState.segments.at(-1)?.text.endsWith('\n')) {
+        updateEditor(true);
+        placeCursorAtPosition(start + text.length);
+    }
     debouncedSave();
     debouncedRenderTree();
-
-    if (structureChanged) {
-        // Structure changed - need full rebuild with cursor restore
-        let cursorPos = 0;
-        if (changes.type === 'insert') {
-            cursorPos = changes.start + changes.text.length;
-        } else if (changes.type === 'delete') {
-            cursorPos = changes.start;
-        } else if (changes.type === 'replace') {
-            cursorPos = changes.start + changes.insertText.length;
-        }
-        console.log('[editor] structure changed, restoring cursor to:', cursorPos, 'change was at:', changes.start);
-
-        // Reposition from root once (repositionSiblings is recursive)
-        const root = findRoot(appState.tree.nodes);
-        if (root) repositionSiblings(root.id);
-
-        updateEditor(true);
-        placeCursorAtPosition(cursorPos);
-    }
-    // If no structure change, browser already updated DOM - just sync data
 }
 
-// Find changes between old and new text
-function findChanges(oldText, newText) {
-    if (oldText === newText) {
-        return { type: 'none' };
-    }
-
-    // Find common prefix
-    let prefixLen = 0;
-    while (prefixLen < oldText.length && prefixLen < newText.length &&
-        oldText[prefixLen] === newText[prefixLen]) {
-        prefixLen++;
-    }
-
-    // Find common suffix
-    let oldSuffixStart = oldText.length;
-    let newSuffixStart = newText.length;
-
-    while (oldSuffixStart > prefixLen && newSuffixStart > prefixLen &&
-        oldText[oldSuffixStart - 1] === newText[newSuffixStart - 1]) {
-        oldSuffixStart--;
-        newSuffixStart--;
-    }
-
-    const deletedText = oldText.substring(prefixLen, oldSuffixStart);
-    const insertedText = newText.substring(prefixLen, newSuffixStart);
-
-    if (deletedText && insertedText) {
-        return {
-            type: 'replace',
-            start: prefixLen,
-            deleteCount: deletedText.length,
-            insertText: insertedText
-        };
-    } else if (insertedText) {
-        return {
-            type: 'insert',
-            start: prefixLen,
-            text: insertedText
-        };
-    } else if (deletedText) {
-        return {
-            type: 'delete',
-            start: prefixLen,
-            count: deletedText.length
-        };
-    }
-
-    return { type: 'none' };
+function replaceParent(child, oldId, newId) {
+    child.parent_ids = getParentIds(child).map(id => id === oldId ? newId : id);
 }
 
-// Apply changes to the tree structure
-function applyChangesToTree(changes, oldText, newText) {
-    let selectedId = appState.tree.selected_node_id;
-    const selectedNode = selectedId ? appState.tree.nodes[selectedId] : null;
-
-    // No valid node exists - create root on insert
-    if (!selectedNode && changes.type === 'insert') {
-        exitLiveSplitMode();
-        editorState.structureChanged = true;
-        const root = createNode(null, changes.text, 'human', null, { x: 100, y: 200 }, {});
-        appState.tree.nodes[root.id] = root;
-        updateSelectedNode(root.id);
-        refreshSegments();
-        saveTree();
-        renderTree();
-        panToNode(root.id);
-        return;
-    }
-
-    if (!selectedNode) return;
-
-    // Check if delete/replace is in an AI node or human with children (needs live-split)
-    const segment = findSegmentAtPosition(changes.start);
-    const node = segment ? appState.tree.nodes[segment.nodeId] : null;
-    const nodeChildren = node ? getChildren(appState.tree.nodes, node.id) : [];
-    const needsLiveSplit = node && (node.type === 'ai' || (node.type === 'human' && nodeChildren.length > 0));
-
-    // Find which segment(s) are affected
-    if (changes.type === 'insert') {
-        // Exit live-split mode on insert/type
-        exitLiveSplitMode();
-        handleInsert(changes.start, changes.text);
-    } else if (changes.type === 'delete') {
-        // Single char delete (backspace) uses live-split for AI and human-with-children
-        if (changes.count === 1 && needsLiveSplit) {
-            if (handleLiveSplitBackspace(changes.start + changes.count)) {
-                refreshSegments();
-                return;
-            }
-        }
-
-        // Exit live-split mode
-        exitLiveSplitMode();
-
-        const deleteEnd = changes.start + changes.count;
-        const totalLen = editorState.segments.reduce((sum, s) => sum + (s.text?.length || 0), 0);
-
-        // Spec 6.1: Select-all (entire document) → destructive, empty tree
-        const isSelectAll = changes.start === 0 && deleteEnd >= totalLen;
-
-        // Check if delete spans multiple nodes
-        const spansMultipleNodes = editorState.segments.some((seg, i) => {
-            const startsInSeg = changes.start >= seg.start && changes.start < seg.end;
-            const endsInDiffSeg = editorState.segments.some((seg2, j) =>
-                j !== i && deleteEnd > seg2.start && deleteEnd <= seg2.end
-            );
-            return startsInSeg && endsInDiffSeg;
-        });
-
-        // Spec 4.3: Full SELECTION of single node WITH PARENT → branch
-        // But spec 2.2: Single-char backspace that empties node → destructive
-        // Check if delete exactly matches one segment and node has parent
-        const wouldEmptyOneNode = segment && changes.start === segment.start &&
-            deleteEnd === segment.end && node;
-        const nodeParentIds = node ? getParentIds(node) : [];
-        const nodeHasParent = nodeParentIds.length > 0;
-        // Only branch for full-node selection (count > 1), not single-char backspace
-        const isSelectionDelete = changes.count > 1;
-        const fullNodeWithParent = wouldEmptyOneNode && nodeHasParent && isSelectionDelete;
-
-        // Spec 2.4: Human bridge between two AI nodes should recombine, not branch
-        let isAIBridge = false;
-        if (fullNodeWithParent && node.type === 'human') {
-            const parent = appState.tree.nodes[nodeParentIds[0]];
-            const children = getChildren(appState.tree.nodes, node.id);
-            // Bridge = parent is AI and has at least one AI child
-            isAIBridge = parent && parent.type === 'ai' &&
-                children.some(c => c.type === 'ai');
-        }
-
-        // Determine if branching is needed:
-        // - AI nodes always branch
-        // - Multi-node selection branches (unless select-all)
-        // - Full selection of node with parent branches (spec 4.3)
-        // - EXCEPT: AI bridges recombine (spec 2.4)
-        const shouldBranch = !isSelectAll && !isAIBridge && (
-            (node && node.type === 'ai') ||
-            spansMultipleNodes ||
-            fullNodeWithParent
-        );
-
-        if (isSelectAll) {
-            // Spec 6.1: Select-all clears ENTIRE tree (not just path nodes)
-            Object.keys(appState.tree.nodes).forEach(id => delete appState.tree.nodes[id]);
-            updateSelectedNode(null);
-            editorState.structureChanged = true;
-        } else if (shouldBranch) {
-            handleBranchingEdit(changes.start, changes.count, '');
-        } else {
-            handleDestructiveDelete(changes.start, changes.count);
-        }
-    } else if (changes.type === 'replace') {
-        // Exit live-split on replace (which includes typing)
-        exitLiveSplitMode();
-
-        // Check if this is a select-all replace (spec 6.2)
-        const totalLen = editorState.segments.reduce((sum, s) => sum + (s.text?.length || 0), 0);
-        const isSelectAllReplace = changes.start === 0 && changes.deleteCount >= totalLen;
-
-        if (isSelectAllReplace) {
-            // Spec 6.2: Select-all + type clears entire tree and creates new root
-            Object.keys(appState.tree.nodes).forEach(id => delete appState.tree.nodes[id]);
-            editorState.structureChanged = true;
-            const root = createNode(null, changes.insertText, 'human', null, { x: 100, y: 200 }, {});
-            appState.tree.nodes[root.id] = root;
-            updateSelectedNode(root.id);
-        } else if (node && node.type === 'ai') {
-            // AI nodes branch, human nodes use destructive
-            handleBranchingEdit(changes.start, changes.deleteCount, changes.insertText);
-        } else {
-            handleDestructiveDelete(changes.start, changes.deleteCount);
-            refreshSegments();
-            handleInsert(changes.start, changes.insertText);
-        }
-    }
-
-    // Refresh segments
-    refreshSegments();
-}
-
-// Handle text insertion
-function handleInsert(position, text) {
-    let segment = findSegmentAtPosition(position);
-    console.log('[editor] handleInsert:', { position, textLen: text.length, segmentNodeId: segment?.nodeId, segmentStart: segment?.start, segmentEnd: segment?.end, cursorNodeId: editorState.cursorNodeId });
-
-    // If cursorNodeId is set & position is at boundary, use cursorNode instead
-    if (editorState.cursorNodeId && segment) {
-        const cursorSegment = editorState.segments.find(s => s.nodeId === editorState.cursorNodeId);
-        if (cursorSegment && position === cursorSegment.end) {
-            // Position is at end of cursor node - use cursor node for this edit
-            segment = cursorSegment;
-            console.log('[editor] using cursorNodeId segment:', cursorSegment.nodeId);
-        }
-    }
-
-    if (!segment) {
-        // Append to end of last node, or create new root
-        const selectedId = appState.tree.selected_node_id;
-        if (selectedId) {
-            const node = appState.tree.nodes[selectedId];
-            if (node) {
-                node.text = (node.text || '') + text;
-            }
-        } else {
-            // No segments and no selected node (tree was cleared) - create new root
-            editorState.structureChanged = true;
-            const root = createNode(null, text, 'human', null, { x: 100, y: 200 }, {});
-            appState.tree.nodes[root.id] = root;
-            updateSelectedNode(root.id);
-        }
-        return;
-    }
-
-    const node = appState.tree.nodes[segment.nodeId];
-    if (!node) {
-        // Stale segment pointing to deleted node - create new root
-        editorState.structureChanged = true;
-        const root = createNode(null, text, 'human', null, { x: 100, y: 200 }, {});
-        appState.tree.nodes[root.id] = root;
-        updateSelectedNode(root.id);
-        return;
-    }
-
-    // Calculate position within this node's text
-    const nodeOffset = position - segment.start;
-
-    if (node.type === 'human') {
-        // Normalize node text to match diff positions (handles imported \r\n)
-        const nodeText = (node.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        node.text = nodeText; // Store normalized version
-        const atEnd = nodeOffset >= nodeText.length;
-        const children = getChildren(appState.tree.nodes, node.id);
-        const hasChildren = children.length > 0;
-        console.log('[editor] human node insert:', { nodeId: node.id, nodeText, nodeOffset, atEnd, hasChildren, childIds: children.map(c => c.id) });
-
-        // If appending to end of human node that has children, create new human child
-        // EXCEPT if we're in inline edit mode for this node (e.g., after branching edit)
-        if (atEnd && hasChildren && editorState.inlineEditNodeId !== node.id) {
-            editorState.structureChanged = true;
-            const newNode = createNode(node.id, text, 'human', null, {
-                x: node.position.x + 320,
-                y: node.position.y
-            }, {});
-            appState.tree.nodes[newNode.id] = newNode;
-            updateSelectedNode(newNode.id);
-            return;
-        }
-
-        // Otherwise insert text directly
-        const before = nodeText.substring(0, nodeOffset);
-        const after = nodeText.substring(nodeOffset);
-        node.text = before + text + after;
-    } else {
-        // AI node - check for adjacent human nodes at boundaries
-        const segmentIndex = editorState.segments.indexOf(segment);
-
-        // At start of AI node - append to previous node (human OR AI parent)
-        // This handles boundary inserts between adjacent nodes in the path
-        if (nodeOffset === 0 && segmentIndex > 0) {
-            const prevSegment = editorState.segments[segmentIndex - 1];
-            const prevNode = appState.tree.nodes[prevSegment.nodeId];
-            if (prevNode) {
-                console.log('[editor] AI boundary insert: appending to', prevNode.id, 'type:', prevNode.type);
-                prevNode.text = (prevNode.text || '') + text;
-                return;
-            }
-        }
-
-        // Normalize AI node text to match diff positions
-        node.text = (node.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
-        // At end of AI node - prepend to next human node if exists
-        if (nodeOffset === node.text.length && segmentIndex < editorState.segments.length - 1) {
-            const nextSegment = editorState.segments[segmentIndex + 1];
-            const nextNode = appState.tree.nodes[nextSegment.nodeId];
-            if (nextNode && nextNode.type === 'human') {
-                nextNode.text = text + (nextNode.text || '');
-                return;
-            }
-        }
-
-        // No adjacent human node - split AI node
-        splitNodeForInsertion(node, nodeOffset, text);
-    }
-}
-
-// Split an AI node to insert human text
-function splitNodeForInsertion(node, offset, insertText) {
-    console.log('[editor] splitNodeForInsertion:', { nodeId: node.id, nodeType: node.type, offset, insertTextLen: insertText.length });
-    editorState.structureChanged = true;
+// Keep the original ID on the left. Only edges from this node move to the right.
+function splitSegment(segment, position) {
     const nodes = appState.tree.nodes;
-
-    // Normalize node text to match diff positions (handles imported \r\n)
-    node.text = (node.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
-    const beforeText = node.text.substring(0, offset);
-    const afterText = node.text.substring(offset);
-    const originalSelectedId = appState.tree.selected_node_id;
-
-    if (!afterText) {
-        // Inserting at end - just append or create child
-        if (beforeText === node.text) {
-            // Create new human child
-            const newNode = createNode(node.id, insertText, 'human', null, {
-                x: node.position.x + 320,
-                y: node.position.y
-            }, {});
-            nodes[newNode.id] = newNode;
-
-            // Only change selection if we were selecting the split node
-            if (originalSelectedId === node.id) {
-                updateSelectedNode(newNode.id);
-            }
-        }
-        return;
-    }
-
-    // Special case: inserting at very start (offset 0) - create sibling, don't empty the node
-    const nodeParentIds = getParentIds(node);
-    if (!beforeText && nodeParentIds.length > 0) {
-        // Create human node as sibling (same parent as AI node)
-        const humanNode = createNode(nodeParentIds[0], insertText, 'human', null, {
-            x: node.position.x,
-            y: node.position.y - 40
-        }, {});
-        nodes[humanNode.id] = humanNode;
-        if (originalSelectedId === node.id) {
-            updateSelectedNode(humanNode.id);
-        }
-        return;
-    }
-
-    // Split: before stays in node, create human node, move after to new child
-    node.text = beforeText;
-
-    // Get existing children
-    const existingChildren = getChildren(nodes, node.id);
-
-    // Create human insertion node
-    const humanNode = createNode(node.id, insertText, 'human', null, {
-        x: node.position.x + 160,
-        y: node.position.y
-    }, {});
-    nodes[humanNode.id] = humanNode;
-
-    // Create continuation node for 'after' text
-    const afterNode = createNode(humanNode.id, afterText, node.type, node.model, {
-        x: humanNode.position.x + 160,
-        y: humanNode.position.y
-    }, {
-        temperature: node.temperature,
-        min_p: node.min_p,
-        max_tokens: node.max_tokens
-    });
-    afterNode.splitFrom = node.id; // Mark as continuation of original node
-    nodes[afterNode.id] = afterNode;
-
-    // Reparent existing children to afterNode
-    existingChildren.forEach(child => {
-        child.parent_ids = [afterNode.id];
-    });
-
-    // Only change selection if we were selecting the split node itself
-    // Otherwise preserve selection (descendant nodes are now under afterNode)
-    if (originalSelectedId === node.id) {
-        updateSelectedNode(afterNode.id);
-    }
-    // Note: repositionSiblings is called from root after structure changes
-}
-
-// Handle branching edit: split tree at position, preserve original as branch, optionally add new text as sibling
-// Per spec 5.1: multi-node selection splits at start, hides original, duplicates remainder to visible path
-function handleBranchingEdit(position, deleteCount, insertText) {
-    console.log('[editor] handleBranchingEdit:', { position, deleteCount, insertTextLen: insertText?.length || 0 });
-    editorState.structureChanged = true;
-    const nodes = appState.tree.nodes;
-
-    const segment = findSegmentAtPosition(position);
-    if (!segment) {
-        if (insertText) {
-            const root = createNode(null, insertText, 'human', null, { x: 100, y: 200 }, {});
-            nodes[root.id] = root;
-            updateSelectedNode(root.id);
-        }
-        return;
-    }
-
     const node = nodes[segment.nodeId];
-    if (!node) {
-        if (insertText) {
-            const root = createNode(null, insertText, 'human', null, { x: 100, y: 200 }, {});
-            nodes[root.id] = root;
-            updateSelectedNode(root.id);
-        }
-        return;
-    }
-
-    // Calculate remainder text ONLY from the node where selection ends (not all downstream nodes)
-    // Downstream nodes are preserved via reparenting to continuation node
-    const endPosition = position + deleteCount;
-    const endSegment = findSegmentAtPosition(endPosition > 0 ? endPosition - 1 : 0);
-    let remainderText = '';
-    if (endSegment && deleteCount > 0) {
-        const endOffsetInSeg = endPosition - endSegment.start;
-        const endNodeText = (endSegment.text || '');
-        if (endOffsetInSeg < endNodeText.length) {
-            remainderText = endNodeText.substring(endOffsetInSeg);
-        }
-    }
-
-    // Normalize node text
-    node.text = (node.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    const offsetInNode = position - segment.start;
-    let branchPoint;
-    let existingChildren = []; // Capture for later use
-    let hiddenNodeId = null; // Track hidden branch for DAG structure
-
-    // Calculate how much of deleteCount falls within this node
-    const deleteCountInNode = Math.min(deleteCount, node.text.length - offsetInNode);
-
-    if (offsetInNode > 0) {
-        // Selection starts in middle of node - split into THREE parts:
-        // 1. textBefore (stays in original node)
-        // 2. selectedText (goes to hidden branch - ONLY the selected portion)
-        // 3. textAfterSelection (continues on visible path)
-        const textBefore = node.text.substring(0, offsetInNode);
-        const selectedText = node.text.substring(offsetInNode, offsetInNode + deleteCountInNode);
-        const textAfterSelection = node.text.substring(offsetInNode + deleteCountInNode);
-
-        // Keep textBefore in original node
-        node.text = textBefore;
-
-        // Get existing children before we modify anything
-        existingChildren = getChildren(nodes, node.id);
-
-        // Create hidden branch with ONLY the selected text (not the entire continuation)
-        if (selectedText) {
-            const hiddenNode = createNode(node.id, selectedText, node.type, node.model, {
-                x: node.position.x + 160,
-                y: node.position.y - 40
-            }, {
-                temperature: node.temperature,
-                min_p: node.min_p,
-                max_tokens: node.max_tokens
-            });
-            hiddenNode.splitFrom = node.id;
-            nodes[hiddenNode.id] = hiddenNode;
-            hiddenNodeId = hiddenNode.id; // Track for DAG
-        }
-
-        // Store textAfterSelection for visible path continuation (used in remainderText logic below)
-        // Override remainderText with the text after selection within this node
-        if (textAfterSelection) {
-            remainderText = textAfterSelection;
-        }
-
-        branchPoint = node;
-    } else {
-        // Selection starts at beginning of node - branch point is parent
-        // Capture existing children BEFORE modifying anything - they need to follow visible path
-        existingChildren = getChildren(nodes, node.id);
-
-        const nodeParentIds = getParentIds(node);
-        if (nodeParentIds.length > 0) {
-            branchPoint = nodes[nodeParentIds[0]];
-        } else {
-            // Node is root and selection starts at 0 - create empty root as parent
-            const emptyRoot = createNode(null, '', 'human', null, {
-                x: node.position.x - 160,
-                y: node.position.y
-            }, {});
-            nodes[emptyRoot.id] = emptyRoot;
-            node.parent_ids = [emptyRoot.id];
-            branchPoint = emptyRoot;
-        }
-
-        // When selection starts at beginning, the original node becomes part of hidden branch
-        // Calculate how much of this node is selected and handle remainder
-        const selectedTextInNode = node.text.substring(0, deleteCountInNode);
-        const textAfterSelection = node.text.substring(deleteCountInNode);
-
-        if (textAfterSelection) {
-            // Original node still has remainder - truncate to selected portion (hidden)
-            // The textAfterSelection will become the visible continuation
-            node.text = selectedTextInNode;
-            remainderText = textAfterSelection;
-            hiddenNodeId = node.id; // The original node IS the hidden branch
-        }
-        // If no textAfterSelection, the entire node is selected - it stays as hidden branch
-    }
-
-    // Create separate nodes for human text and AI remainder (don't mix types)
-    let newSelectedId = null;
-
-    if (insertText && branchPoint) {
-        // Create human node with typed text
-        const humanNode = createNode(branchPoint.id, insertText, 'human', null, {
-            x: branchPoint.position.x + 160,
-            y: branchPoint.position.y + 60
-        }, {});
-        nodes[humanNode.id] = humanNode;
-        newSelectedId = humanNode.id;
-
-        // If there's remainder text, create AI continuation as child of human node
-        if (remainderText) {
-            const aiNode = createNode(humanNode.id, remainderText, 'ai', node.model, {
-                x: humanNode.position.x + 160,
-                y: humanNode.position.y
-            }, {
-                temperature: node.temperature,
-                min_p: node.min_p,
-                max_tokens: node.max_tokens
-            });
-            nodes[aiNode.id] = aiNode;
-
-            // DAG structure: aiNode has both humanNode AND hiddenNode as parents (1-2-1 merge)
-            // This allows viewing the continuation from either the visible OR hidden branch
-            if (hiddenNodeId) {
-                aiNode.parent_ids = [humanNode.id, hiddenNodeId];
-            }
-
-            // Children follow the visible path (aiNode), not the hidden branch
-            existingChildren.forEach(child => {
-                child.parent_ids = [aiNode.id];
-            });
-
-            // Preserve original selection depth: if original selected node is now a descendant
-            // of aiNode (via reparented children), keep it selected to show full context
-            const originalSelectedId = appState.tree.selected_node_id;
-            let keepOriginalSelection = false;
-            if (originalSelectedId && originalSelectedId !== node.id) {
-                // Check if original selection is a descendant of any reparented child
-                const isDescendantOfVisible = existingChildren.some(child => {
-                    if (child.id === originalSelectedId) return true;
-                    // Check if original is a descendant of this child
-                    const descendants = getDescendants(nodes, child.id);
-                    return descendants.some(d => d.id === originalSelectedId);
-                });
-                if (isDescendantOfVisible) {
-                    keepOriginalSelection = true;
-                }
-            }
-
-            if (keepOriginalSelection) {
-                // Keep original selection - full context stays visible
-                newSelectedId = originalSelectedId;
-            } else {
-                // Fall back to aiNode if original isn't accessible
-                newSelectedId = aiNode.id;
-            }
-            editorState.cursorNodeId = humanNode.id;
-            editorState.inlineEditNodeId = humanNode.id;
-        }
-    } else if (remainderText && branchPoint) {
-        // No insertText but has remainder - create AI node directly
-        const aiNode = createNode(branchPoint.id, remainderText, 'ai', node.model, {
-            x: branchPoint.position.x + 160,
-            y: branchPoint.position.y + 60
-        }, {
-            temperature: node.temperature,
-            min_p: node.min_p,
-            max_tokens: node.max_tokens
-        });
-        nodes[aiNode.id] = aiNode;
-
-        // DAG structure: aiNode has both branchPoint AND hiddenNode as parents (1-2-1 merge)
-        if (hiddenNodeId) {
-            aiNode.parent_ids = [branchPoint.id, hiddenNodeId];
-        }
-
-        // Children follow the visible path (aiNode), not the hidden branch
-        existingChildren.forEach(child => {
-            child.parent_ids = [aiNode.id];
-        });
-
-        newSelectedId = aiNode.id;
-    }
-
-    if (newSelectedId) {
-        updateSelectedNode(newSelectedId);
-    } else if (branchPoint) {
-        // Pure split with no remainder (selection extends to end of doc)
-        const branchPointText = (branchPoint.text || '').trim();
-        if (!branchPointText) {
-            const children = getChildren(nodes, branchPoint.id);
-            if (children.length > 0) {
-                updateSelectedNode(children[0].id);
-            } else {
-                updateSelectedNode(branchPoint.id);
-            }
-        } else {
-            updateSelectedNode(branchPoint.id);
-        }
-    }
+    const offset = position - segment.start;
+    node.text = node.text.replace(/\r\n?/g, '\n');
+    const tail = createNode(node.id, node.text.slice(offset), node.type, node.model,
+        { x: node.position.x + 320, y: node.position.y }, node);
+    node.text = node.text.slice(0, offset);
+    for (const child of getChildren(nodes, node.id)) replaceParent(child, node.id, tail.id);
+    nodes[tail.id] = tail;
+    return tail;
 }
 
-// Check if a position is inside an AI node
-function isPositionInAINode(position) {
+function humanChild(parent, text) {
+    const node = createNode(parent?.id, text, 'human', null,
+        { x: parent ? parent.position.x + 320 : 100, y: parent?.position.y ?? 200 });
+    appState.tree.nodes[node.id] = node;
+    return node;
+}
+
+function insertIntoPath(position, text) {
+    const {nodes, selected_path: path, selected_node_id: selected} = appState.tree;
     const segment = findSegmentAtPosition(position);
-    if (!segment) return false;
-    const node = appState.tree.nodes[segment.nodeId];
-    return node && node.type === 'ai';
-}
-
-// Check if a delete operation would completely empty any node
-// Returns true only if branching is appropriate (node has parent or siblings)
-function wouldDeleteEmptyNode(position, count) {
-    const endPosition = position + count;
-
-    for (const segment of editorState.segments) {
-        const overlapStart = Math.max(position, segment.start);
-        const overlapEnd = Math.min(endPosition, segment.end);
-
-        if (overlapStart < overlapEnd) {
-            const node = appState.tree.nodes[segment.nodeId];
-            if (!node) continue;
-
-            const nodeText = (node.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-            const deleteStart = overlapStart - segment.start;
-            const deleteEnd = overlapEnd - segment.start;
-
-            // Would this delete empty the node?
-            const before = nodeText.substring(0, deleteStart);
-            const after = nodeText.substring(deleteEnd);
-            if ((before + after).length === 0) {
-                // Only branch if the node has a parent (not root) or has siblings
-                // Branching a lone root node creates an unusable empty root
-                const nodeParentIds = getParentIds(node);
-                if (nodeParentIds.length > 0) {
-                    return true; // Has parent, safe to branch
-                }
-                // Check if node has siblings (other roots or children of same parent)
-                const siblings = Object.values(appState.tree.nodes).filter(n => {
-                    if (n.id === node.id) return false;
-                    const nParentIds = getParentIds(n);
-                    // Same parents means siblings
-                    return nodeParentIds.length === 0 ? nParentIds.length === 0 :
-                        nodeParentIds.some(pid => nParentIds.includes(pid));
-                });
-                if (siblings.length > 0) {
-                    return true; // Has siblings, safe to branch
-                }
-                // Lone root with no parent - don't branch, just delete normally
-                return false;
-            }
-        }
+    const current = nodes[segment?.nodeId ?? selected];
+    const offset = position - (segment?.start ?? 0);
+    const index = path.indexOf(current.id);
+    const prev = nodes[path[index - 1]];
+    const atEnd = position === (editorState.segments.at(-1)?.end ?? 0);
+    const shared = !isLeaf(nodes, selected) || path.some(id => isConvergence(nodes[id])) ||
+        getChildren(nodes, current.id).length > 1;
+    const inline = editorState.inlineEditNodeId;
+    if (!atEnd && offset === 0 && prev?.type === 'human' && getChildren(nodes, prev.id).length === 1 &&
+        (!shared || prev.id === inline)) {
+        prev.text += text;
+        return;
     }
-    return false;
-}
-
-// Handle text deletion (destructive - for single char backspace without selection)
-function handleDestructiveDelete(position, count) {
-    const endPosition = position + count;
-    console.log('[editor] handleDestructiveDelete:', { position, count, endPosition });
-
-    // Compute all deletions upfront from current segments (avoids stale iteration)
-    const deletions = [];
-    for (const segment of editorState.segments) {
-        const overlapStart = Math.max(position, segment.start);
-        const overlapEnd = Math.min(endPosition, segment.end);
-
-        if (overlapStart < overlapEnd) {
-            deletions.push({
-                nodeId: segment.nodeId,
-                startOffset: overlapStart - segment.start,
-                endOffset: overlapEnd - segment.start
-            });
-        }
+    if (current.type === 'human' && (!shared || current.id === inline) && (!atEnd || isLeaf(nodes, current.id))) {
+        const value = segment?.text || '';
+        current.text = value.slice(0, offset) + text + value.slice(offset);
+        return;
     }
 
-    // Apply deletions to nodes
-    for (const del of deletions) {
-        const node = appState.tree.nodes[del.nodeId];
-        if (!node) continue;
-
-        // Normalize node text to match diff positions (handles imported \r\n)
-        node.text = (node.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
-        const before = node.text.substring(0, del.startOffset);
-        const after = node.text.substring(del.endOffset);
-        node.text = before + after;
-
-        if (!node.text) {
-            maybeRemoveEmptyNode(node);
-        }
-    }
-}
-
-// Remove empty node, reparenting children to grandparent
-function maybeRemoveEmptyNode(node) {
-    const nodeParentIds = getParentIds(node);
-    console.log('[editor] maybeRemoveEmptyNode:', { nodeId: node.id, type: node.type, hasParent: nodeParentIds.length > 0 });
     editorState.structureChanged = true;
-    const nodes = appState.tree.nodes;
-
-    // If root node is emptied, promote child on selected branch to new root
-    if (nodeParentIds.length === 0) {
-        const children = getChildren(nodes, node.id);
-        if (children.length === 0) {
-            // No children - actually clear the tree
-            Object.keys(nodes).forEach(id => delete nodes[id]);
-            updateSelectedNode(null);
-            return;
-        }
-
-        // Find child on path to selected node (or first child if root was selected)
-        let newRoot = children[0];
-        if (appState.tree.selected_node_id && appState.tree.selected_node_id !== node.id) {
-            const pathHint = appState.tree.selected_path || [];
-            const path = getPathToNode(nodes, appState.tree.selected_node_id, pathHint);
-            // path[0] is root, path[1] is the child we want
-            if (path.length > 1 && path[0].id === node.id) {
-                newRoot = path[1];
-            }
-        }
-
-        // Promote child to root
-        newRoot.parent_ids = [];
-
-        // Reparent other children to the new root (prevents orphans)
-        children.forEach(child => {
-            if (child.id !== newRoot.id) {
-                child.parent_ids = [newRoot.id];
-            }
-        });
-
-        delete nodes[node.id];
-
-        // Update selection if it was on the old root
-        if (appState.tree.selected_node_id === node.id) {
-            updateSelectedNode(newRoot.id);
-        }
+    if (atEnd) {
+        const human = humanChild(nodes[selected], text);
+        editorState.inlineEditNodeId = human.id;
+        updateSelectedNode(human.id);
         return;
     }
 
-    const parent = nodes[nodeParentIds[0]];
+    let left = offset ? current : prev;
+    const right = offset ? splitSegment(segment, position) : current;
+    const prefix = path.slice(0, index);
+    if (offset) prefix.push(current.id);
+    if (shared && !left) {
+        left = humanChild(null, '');
+        right.parent_ids = [left.id];
+        prefix.push(left.id);
+    }
+    const human = humanChild(left, text);
+    // In a shared continuation, keeping the direct edge preserves the other reading.
+    if (shared) addParentToNode(right, human.id);
+    else if (left) replaceParent(right, left.id, human.id);
+    else right.parent_ids = [human.id];
+    if (offset && !shared) right.splitFrom = current.id;
+    editorState.inlineEditNodeId = human.id;
+    appState.tree.selected_path = [...prefix, human.id, right.id, ...path.slice(index + 1)];
+    updateSelectedNode(selected === current.id ? right.id : selected);
+}
+
+// Split the end first so both boundaries still refer to the original offsets.
+// Original and edited paths converge at the first untouched character.
+function branchSelection(start, end, text) {
+    const {nodes, selected_path: path} = appState.tree;
+    const first = findSegmentAtPosition(start);
+    const last = findSegmentAtPosition(end - 1);
+    const firstIndex = path.indexOf(first.nodeId);
+    const lastIndex = path.indexOf(last.nodeId);
+    const prefix = path.slice(0, firstIndex);
+    const suffix = path.slice(lastIndex + 1);
+    if (end < last.end) suffix.unshift(splitSegment(last, end).id);
+    if (start > first.start) {
+        splitSegment(first, start);
+        prefix.push(first.nodeId);
+    }
+    if (!prefix.length) {
+        const root = humanChild(null, '');
+        nodes[first.nodeId].parent_ids = [root.id];
+        prefix.push(root.id);
+    }
+    let parent = nodes[prefix.at(-1)];
+    if (text) {
+        parent = humanChild(parent, text);
+        editorState.inlineEditNodeId = parent.id;
+        prefix.push(parent.id);
+    }
+    if (suffix.length) {
+        const next = nodes[suffix[0]];
+        addParentToNode(next, parent.id);
+    }
+    appState.tree.selected_path = [...prefix, ...suffix];
+    updateSelectedNode(suffix.at(-1) ?? parent.id);
+    editorState.structureChanged = true;
+}
+
+// Removing text inserted into a model span rejoins its two original halves.
+function removeHumanBridge(node) {
+    const {nodes, selected_node_id: selected} = appState.tree;
+    const parent = nodes[getParentIds(node)[0]];
     const children = getChildren(nodes, node.id);
-
-    // Check for split AI node recombination:
-    // If this empty human node sits between a parent AI node and a single child AI node
-    // that was split from that parent, recombine them
-    if (node.type === 'human' && parent && parent.type === 'ai' &&
-        children.length === 1 && children[0].type === 'ai' &&
-        children[0].splitFrom === parent.id) {
-
-        const continuation = children[0];
-
-        // Merge continuation text into parent
-        parent.text = (parent.text || '') + (continuation.text || '');
-
-        // Reparent continuation's children to parent
-        getChildren(nodes, continuation.id).forEach(child => {
-            child.parent_ids = [parent.id];
-        });
-
-        // Update selection
-        if (appState.tree.selected_node_id === node.id ||
-            appState.tree.selected_node_id === continuation.id) {
-            updateSelectedNode(parent.id);
-        }
-
-        // Delete the empty human node and the continuation node
+    if (parent?.type !== 'ai' || isConvergence(node) || !children.some(child => child.type === 'ai')) return false;
+    const tail = children[0];
+    if (children.length === 1 && tail.splitFrom === parent.id && !isConvergence(tail) &&
+        getChildren(nodes, parent.id).length === 1) {
+        parent.text += tail.text;
+        for (const child of getChildren(nodes, tail.id)) replaceParent(child, tail.id, parent.id);
+        delete nodes[tail.id];
         delete nodes[node.id];
-        delete nodes[continuation.id];
-        return;
+        updateSelectedNode(selected === node.id || selected === tail.id ? parent.id : selected);
+    } else {
+        deleteNodePreserveChildren(nodes, node.id);
+        updateSelectedNode(selected === node.id ? parent.id : selected);
     }
-
-    // Update selection before deleting
-    if (appState.tree.selected_node_id === node.id) {
-        updateSelectedNode(nodeParentIds[0]);
-    }
-
-    // Delete node but preserve children (reparent to grandparent)
-    deleteNodePreserveChildren(nodes, node.id);
+    return true;
 }
 
 // Find segment at a text position
@@ -1482,6 +632,7 @@ function refreshSegments() {
     // Use stored path as hint for DAG navigation
     const pathHint = appState.tree.selected_path || [];
     const path = getPathToNode(appState.tree.nodes, selectedId, pathHint);
+    appState.tree.selected_path = path.map(n => n.id);
     editorState.segments = [];
     let position = 0;
 
@@ -1505,36 +656,18 @@ function refreshSegments() {
     });
 }
 
-// Unified text insertion: handles paste, enter, drop
-// 1. Get cursor position and selection
-// 2. Insert text node at cursor
-// 3. Place cursor at end of inserted text (in text node, not after element)
-// 4. Trigger input event for tree sync
 function insertTextAtCursor(text) {
-    const editor = document.getElementById('editor');
-    if (!editor) return;
+    const range = editorRange(document.getElementById('editor'));
+    if (range) applyEditorEdit(range.start, range.end, text);
+}
 
-    const selection = window.getSelection();
-    if (!selection.rangeCount) return;
-
-    const range = selection.getRangeAt(0);
-
-    // Delete any selected content first
-    range.deleteContents();
-
-    // Create text node and insert
-    const textNode = document.createTextNode(text);
-    range.insertNode(textNode);
-
-    // CRITICAL: Place cursor at END of the inserted text node
-    // Use setStart with the text node itself, not setStartAfter (which uses parent element)
-    range.setStart(textNode, text.length);
-    range.collapse(true);
-    selection.removeAllRanges();
-    selection.addRange(range);
-
-    // Trigger input event for tree sync
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
+function handleEditorCut(e) {
+    const range = editorRange(e.currentTarget);
+    if (!range || range.start === range.end || !e.clipboardData) return;
+    const value = editorState.segments.map(segment => segment.text).join('');
+    e.clipboardData.setData('text/plain', value.slice(range.start, range.end));
+    e.preventDefault();
+    applyEditorEdit(range.start, range.end, '');
 }
 
 // Handle paste - plain text only, normalize line endings
@@ -1577,8 +710,9 @@ function handleEditorDrop(e) {
 
 // Handle keyboard shortcuts
 function handleEditorKeydown(e) {
+    if (e.isComposing) return;
     // Undo - prevent browser undo which conflicts with tree structure
-    if (e.key === 'z' && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
+    if (e.key.toLowerCase() === 'z' && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
         e.preventDefault();
         undo();
         return;
@@ -1586,7 +720,7 @@ function handleEditorKeydown(e) {
 
     // Redo (Ctrl+Y or Ctrl+Shift+Z)
     if ((e.key === 'y' && (e.ctrlKey || e.metaKey)) ||
-        (e.key === 'z' && (e.ctrlKey || e.metaKey) && e.shiftKey)) {
+        (e.key.toLowerCase() === 'z' && (e.ctrlKey || e.metaKey) && e.shiftKey)) {
         e.preventDefault();
         redo();
         return;
@@ -1600,7 +734,7 @@ function handleEditorKeydown(e) {
     }
 
     // Plain Enter - insert newline
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter') {
         e.preventDefault();
         insertTextAtCursor('\n');
     }
@@ -1712,6 +846,7 @@ function getCursorPosition(container) {
     const selection = window.getSelection();
     if (!selection.rangeCount) return 0;
     const range = selection.getRangeAt(0);
+    if (!container.contains(range.startContainer)) return 0;
     return getAbsoluteOffset(container, range.startContainer, range.startOffset);
 }
 
@@ -1830,73 +965,20 @@ function setCursorAfter(node) {
     window.getSelection().addRange(range);
 }
 
-// Model color index (1-5, cycling)
-const modelColorIndices = new Map();
-let nextColorIndex = 1;
-
-function getModelColorIndex(model) {
-    if (!model) return 1;
-
-    if (!modelColorIndices.has(model)) {
-        modelColorIndices.set(model, nextColorIndex);
-        nextColorIndex = (nextColorIndex % 5) + 1;
-    }
-
-    return modelColorIndices.get(model);
-}
-
-// Update model legend by scanning tree nodes
 function updateModelLegend() {
     const legend = document.getElementById('model-legend');
-    if (!legend) return;
-
-    // Always show "human" first
-    let html = `<div class="legend-item">
-        <span class="legend-dot color-human"></span>
-        <span class="legend-name">human</span>
-    </div>`;
-
-    // Scan tree for all unique models and ensure they have color indices
-    const models = new Set();
-    Object.values(appState.tree.nodes).forEach(node => {
-        if (node.type === 'ai' && node.model) {
-            models.add(node.model);
-            getModelColorIndex(node.model); // ensure color is assigned
-        }
-    });
-
-    models.forEach(model => {
-        const colorIndex = getModelColorIndex(model);
-        html += `<div class="legend-item">
-            <span class="legend-dot color-${colorIndex}"></span>
-            <span class="legend-name" title="${model}">${model}</span>
-        </div>`;
-    });
-    legend.innerHTML = html;
-}
-
-// Get text content from DOM, properly handling BR elements as newlines
-function getTextFromDOM(container) {
-    let text = '';
-    const walk = node => {
-        if (node.nodeType === Node.TEXT_NODE) {
-            text += node.textContent;
-        } else if (node.nodeName === 'BR') {
-            text += '\n';
-        } else {
-            for (const child of node.childNodes) {
-                walk(child);
-            }
-        }
-    };
-    walk(container);
-    return text;
-}
-
-// Escape HTML and convert newlines to <br> for proper display
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    // Normalize line endings and convert to <br>
-    return div.innerHTML.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n/g, '<br>');
+    const models = new Set(Object.values(appState.tree.nodes).filter(n => n.type === 'ai').map(n => n.model));
+    legend.replaceChildren();
+    for (const model of [null, ...models]) {
+        const item = document.createElement('div');
+        item.className = 'legend-item';
+        const dot = document.createElement('span');
+        dot.className = 'legend-dot';
+        dot.style.background = model ? getModelColor(model) : 'var(--color-human)';
+        const label = document.createElement('span');
+        label.className = 'legend-name';
+        label.title = label.textContent = model || 'Human';
+        item.append(dot, label);
+        legend.appendChild(item);
+    }
 }
